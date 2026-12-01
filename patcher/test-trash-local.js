@@ -10,8 +10,11 @@
 //   C. nothing works: the helper must return false, so LiteSync shows its
 //      "Could not move to the trash" notice instead of silently lying.
 //
-// The bind-mount case uses the REAL /proc/self/mountinfo and REAL files, so
-// it is skipped (not failed) when the machine has no bind-mounted vault.
+// The files are REAL files in a temp directory, because the patched helper
+// decides whether a file is gone by looking at the filesystem (Obsidian's
+// index lags behind a move). The bind-mount case uses the REAL
+// /proc/self/mountinfo and the REAL vault, so it is skipped -- not failed --
+// on a machine that has no bind-mounted vault.
 //
 // Usage:  node patcher/test-trash-local.js [patched-main.js]
 
@@ -24,8 +27,10 @@ const acorn = require(
 );
 
 const bundlePath =
-  process.argv[2] ||
-  path.join(__dirname, "..", "main.js"); // the repo's patched bundle
+  process.argv[2] || path.join(__dirname, "..", "main.js"); // the patched bundle
+
+const BIND_MOUNT = "/home/adam/vault-dell";
+const REAL_VAULT = "/home/adam/Obsidian/Rosie";
 
 function findTrashLocal(src) {
   const ast = acorn.parse(src, {
@@ -59,30 +64,38 @@ function findTrashLocal(src) {
   return found;
 }
 
-// A fake adapter over a fake vault.
-function makeApp(state, opts) {
+// A fake Obsidian over a real directory.
+function makeApp(root, opts) {
   const calls = [];
+  const trashDir = path.join(root, "__trash__");
+  fs.mkdirSync(trashDir, { recursive: true });
   const adapter = {
     async stat(rel) {
-      return state.exists(rel) ? { mtime: 0, size: 1 } : null;
+      return fs.existsSync(path.join(root, rel))
+        ? { mtime: 0, size: 1 }
+        : null;
     },
     getFullPath(rel) {
       // Obsidian's getFullPath is synchronous.
-      return (opts.absPrefix || "/vault") + "/" + rel;
+      return (opts.absPrefix || root) + "/" + rel;
     },
     async trashSystem(p) {
       calls.push("trashSystem:" + p);
       if (opts.trashSystemFails && opts.trashSystemFails(p)) return false;
-      const rel = p.slice((opts.absPrefix || "/vault").length + 1);
-      if (!state.exists(rel)) return false;
-      state.remove(rel);
+      // The real path is the one the file is actually at.
+      const real = opts.realPrefix ? opts.realPrefix + p.slice((opts.absPrefix || root).length) : p;
+      if (!fs.existsSync(real)) return false;
+      fs.renameSync(real, path.join(trashDir, path.basename(real)));
       return true;
     },
     async trashLocal(rel) {
       calls.push("trashLocal:" + rel);
       if (opts.trashLocalFails) return false;
-      if (!state.exists(rel)) return false;
-      state.remove(rel);
+      const p = path.join(root, rel);
+      if (!fs.existsSync(p)) return false;
+      const dest = path.join(root, ".trash", path.basename(rel));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.renameSync(p, dest);
       return true;
     },
   };
@@ -90,30 +103,21 @@ function makeApp(state, opts) {
     vault: {
       adapter,
       getAbstractFileByPath(rel) {
-        return state.exists(rel) ? { path: rel } : null;
+        return fs.existsSync(path.join(root, rel)) ? { path: rel } : null;
       },
     },
     fileManager: {
       async trashFile() {
         calls.push("trashFile");
         if (opts.trashFileMoves) {
-          // Obsidian's real behaviour on the Mac.
-          state.remove(opts.trashFileMoves);
+          const p = path.join(root, opts.trashFileMoves);
+          if (fs.existsSync(p)) fs.renameSync(p, path.join(trashDir, path.basename(p)));
         }
         // On the Dell it resolves without moving anything.
       },
     },
   };
   return { app, calls };
-}
-
-function makeState(files) {
-  const present = new Set(files);
-  return {
-    exists: (rel) => present.has(rel),
-    remove: (rel) => present.delete(rel),
-    has: (rel) => present.has(rel),
-  };
 }
 
 let failures = 0;
@@ -127,27 +131,28 @@ async function main() {
   const fnText = findTrashLocal(src);
   // Evaluate the patched function on its own. `require` is injected so the
   // function can reach node's fs and the "obsidian" module.
-  const make = new Function(
+  const trashLocal = new Function(
     "require",
     fnText + "\nreturn trashLocal;"
+  )((name) =>
+    name === "obsidian" ? { Platform: { isMobileApp: false } } : require(name)
   );
-  const fakeRequire = (name) => {
-    if (name === "obsidian") return { Platform: { isMobileApp: false } };
-    return require(name);
-  };
-  const trashLocal = make(fakeRequire);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "litesync-en-trash-"));
 
   // --- case C: nothing works -> must return false -------------------
   {
-    const state = makeState(["a.md"]);
-    const { app, calls } = makeApp(state, {
+    const root = path.join(tmp, "c");
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "a.md"), "x");
+    const { app, calls } = makeApp(root, {
       trashFileMoves: null,
       trashSystemFails: () => true,
       trashLocalFails: true,
     });
     const r = await trashLocal(app, "a.md");
     check("C: returns false when no trash method works", r === false, "got " + r);
-    check("C: the file is still there", state.has("a.md"));
+    check("C: the file is still there", fs.existsSync(path.join(root, "a.md")));
     check("C: it tried the OS trash and the local trash",
       calls.some((c) => c.startsWith("trashSystem")) &&
       calls.some((c) => c.startsWith("trashLocal")),
@@ -156,53 +161,46 @@ async function main() {
 
   // --- case B: fileManager.trashFile() works (the Mac) ---------------
   {
-    const state = makeState(["b.md"]);
-    const { app } = makeApp(state, {
-      trashFileMoves: "b.md",
-      absPrefix: "/Users/adam/Obsidian/Rosie",
-    });
+    const root = path.join(tmp, "b");
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "b.md"), "x");
+    const { app } = makeApp(root, { trashFileMoves: "b.md" });
     const r = await trashLocal(app, "b.md");
     check("B: returns true when trashFile moves the file", r === true, "got " + r);
-    check("B: the file is gone", !state.has("b.md"));
+    check("B: the file is gone", !fs.existsSync(path.join(root, "b.md")));
   }
 
   // --- case A: the Dell ---------------------------------------------
-  // The real bind mount, real files, real /proc/self/mountinfo.
-  const bindMount = "/home/adam/vault-dell";
-  const realPath = "/home/adam/Obsidian/Rosie";
   const mountInfo = fs.existsSync("/proc/self/mountinfo")
     ? fs.readFileSync("/proc/self/mountinfo", "utf8")
     : "";
   const hasBind =
-    mountInfo.includes(" " + bindMount + " ") &&
-    fs.existsSync(bindMount) &&
-    fs.existsSync(realPath);
+    mountInfo.includes(" " + BIND_MOUNT + " ") &&
+    fs.existsSync(BIND_MOUNT) &&
+    fs.existsSync(REAL_VAULT);
   if (!hasBind) {
     console.log("  SKIP  A: no bind-mounted vault on this machine");
   } else {
     const rel = "zz-trash-local-test.md";
-    const absMount = bindMount + "/" + rel;
-    const absReal = realPath + "/" + rel;
-    fs.writeFileSync(absReal, "---\ntype: note\n---\ntest\n");
-    // The file is reachable through both paths; the mount path is what
-    // Obsidian hands to the OS trash, and the OS trash refuses it.
-    const state = makeState([rel]);
-    const { app, calls } = makeApp(state, {
+    fs.writeFileSync(path.join(REAL_VAULT, rel), "---\ntype: note\n---\ntest\n");
+    const { app, calls } = makeApp(REAL_VAULT, {
       trashFileMoves: null, // resolves without moving
-      absPrefix: bindMount,
-      trashSystemFails: (p) => p.startsWith(bindMount + "/"),
+      absPrefix: BIND_MOUNT, // what Obsidian hands to the OS trash
+      realPrefix: REAL_VAULT, // where the file really is
+      trashSystemFails: (p) => p.startsWith(BIND_MOUNT + "/"),
     });
     const r = await trashLocal(app, rel);
     check("A: returns true on the Dell", r === true, "got " + r);
-    check("A: the file is gone from the vault", !state.has(rel));
+    check("A: the file is gone from the vault", !fs.existsSync(path.join(REAL_VAULT, rel)));
     check("A: it tried the real path through the mount source",
-      calls.includes("trashSystem:" + absReal),
+      calls.includes("trashSystem:" + REAL_VAULT + "/" + rel),
       calls.join(", "));
-    check("A: the file is still on disk (the OS trash took it)",
-      fs.existsSync(absReal));
-    fs.unlinkSync(absReal);
+    check("A: the file was moved, not copied",
+      !fs.existsSync(path.join(REAL_VAULT, rel)));
+    if (fs.existsSync(path.join(REAL_VAULT, rel))) fs.unlinkSync(path.join(REAL_VAULT, rel));
   }
 
+  fs.rmSync(tmp, { recursive: true, force: true });
   console.log(failures === 0 ? "\n  all tests passed" : "\n  " + failures + " FAILED");
   process.exit(failures === 0 ? 0 : 1);
 }

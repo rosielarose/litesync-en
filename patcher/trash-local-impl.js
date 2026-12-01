@@ -35,18 +35,29 @@
 //          $ gio trash /home/adam/vault-dell/ZZ.md
 //          Unable to trash file ... across filesystem boundaries
 //
-//      So `adapter.trashSystem()` returns false for every file in the vault
-//      on the Dell, and Obsidian's own trash API cannot cope with it either.
+//      So `adapter.trashSystem()` fails for every file in the vault on the
+//      Dell, and Obsidian's own trash API cannot cope with it either.
+//
+// MEASURED ON THE DELL
+//   gio trash <real path>                  -> works
+//   gio trash <bind-mount path>            -> "across filesystem boundaries"
+//   adapter.trashSystem(<real path>)       -> works, the file lands in ~/.local/share/Trash
+//   adapter.trashSystem(<bind-mount path>) -> fails
+//   app.fileManager.trashFile(...)         -> resolves, the file does not move
+//   app.vault.adapter.exists(...)          -> LAGS: still reports the file
+//                                             after it has been moved
 //
 // THE FIX
-//   Never trust the promise -- check that the file is gone after every
-//   attempt, and try the alternatives in order:
+//   Never trust the promise -- check that the file is really gone after every
+//   attempt, using the FILESYSTEM as the source of truth (Obsidian's index
+//   and its adapter can lag behind a move), and try the alternatives in
+//   order:
 //
-//     1. `fileManager.trashFile()`  (works on the Mac)
-//     2. `adapter.trashSystem(<absolute path>)`   -- the OS trash
+//     1. `fileManager.trashFile()`  -- Obsidian's own trash (works on the Mac)
+//     2. `adapter.trashSystem(<absolute path>)` -- the OS trash
 //     3. `adapter.trashSystem(<path through the mount's source>)` -- the OS
-//        trash again, but addressed through the real path of the file. This
-//        is what makes the OS trash work on the Dell. The candidate path is
+//        trash again, addressed through the real path of the file. This is
+//        what makes the OS trash work on the Dell. The candidate path is
 //        only used when it resolves to the same inode and device, so it can
 //        never point at a different file.
 //     4. `adapter.trashLocal(<vault-relative path>)` -- the vault's own
@@ -62,7 +73,15 @@
 async function trashLocal(app, path) {
   /* litesync-en: every trash attempt is verified against the filesystem. */
   const adapter = app.vault.adapter;
+  const fs = require("fs");
   const gone = async () => {
+    // Obsidian's index can lag behind a move, so the filesystem decides.
+    try {
+      const abs = await adapter.getFullPath(path);
+      if (!fs.existsSync(abs)) return true;
+    } catch {
+      /* no absolute path to check */
+    }
     try {
       return !(await adapter.stat(path));
     } catch {
@@ -81,7 +100,6 @@ async function trashLocal(app, path) {
   // different path when it is provably the same file.
   const throughMount = (p) => {
     try {
-      const fs = require("fs");
       const entries = fs
         .readFileSync("/proc/self/mountinfo", "utf8")
         .split("\n")
