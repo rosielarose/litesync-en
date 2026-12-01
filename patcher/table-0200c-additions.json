@@ -1,0 +1,13 @@
+{
+ "\n本地内容未被修改，下轮同步会自动重试": "\nThe local content was not modified; the next sync will retry automatically",
+ "\n本地版本已保存为 ": "\nThe local version was saved as ",
+ " 在本平台上是同一个文件名\n请在任一设备上改名后自动恢复": " is the same file name on this platform\nRename it on any device and it recovers automatically",
+ "\n移走该文件夹后会自动补齐": "\nIt will be filled in automatically once that folder is moved out of the way",
+ "\n请手动删除": "\nPlease delete it manually",
+ "\n请运行 \"Resolve conflicts\" 处理": "\nRun \"Resolve conflicts\" to handle it",
+ "\n（该内容在其他设备上已被删除；如确需恢复请修改后再保存，或手动删除本地文件）": "\n(This content was deleted on another device; to restore it, edit and save it again, or delete the local file manually)",
+ "\n本地版本已另存为副本": "\nThe local version was saved as a copy",
+ " 在部分系统上会被视为同一个文件；\n": " is treated as the same file on some systems;\n",
+ " 个文件的路径已伪名化，服务器上的明文路径已抹除。\n其他设备下次同步会自动对账（需 0.12+ 并解锁 E2EE）": " files' paths have been pseudonymised and the plaintext paths on the server erased.\nOther devices will reconcile automatically on the next sync (requires 0.12+ and unlocked E2EE)",
+ "）。\nv0.12.1 不执行不可逆的明文抹除：服务器上仍保留旧的明文路径记录（tombstone/历史），正式抹除请等待 v0.13.0 的隐私 tombstone ledger。\n随时可在设置中「放弃路径加密迁移」退回 plain。": ").\nv0.12.1 does not perform the irreversible plaintext erasure: the server still keeps the old plaintext path records (tombstone/history); the real erasure waits for v0.13.0's privacy tombstone ledger.\nYou can go back to plain at any time via \"Abandon path encryption migration\" in the settings."
+}

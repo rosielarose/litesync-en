@@ -32,7 +32,7 @@ var import_obsidian = require("obsidian");
 var ProtocolValueError = class extends Error {
   constructor(field, got, where) {
     super(
-      `Invalid protocol field: ${field}=${describe(got)}${where ? `\uFF08${where}\uFF09` : ""} — this operation was stopped; truncated or forged values are never used`
+      `Invalid protocol field: ${field}=${describe(got)}${where ? `(${where})` : ""} — this operation was stopped; truncated or forged values are never used`
     );
     this.field = field;
     this.got = got;
@@ -803,7 +803,7 @@ async function request(p) {
 var MigrationValidationError = class extends Error {
   constructor(failures) {
     super(
-      `Migration verification failed (${failures.length} items):` + failures.map((f) => `${f.check}\uFF08${f.code} \xD7${f.count}\uFF09`).join("\uFF1B")
+      `Migration verification failed (${failures.length} items):` + failures.map((f) => `${f.check}(${f.code} \xD7${f.count})`).join("; ")
     );
     this.failures = failures;
     this.name = "MigrationValidationError";
@@ -1544,7 +1544,7 @@ function parseConflict(text, path) {
 function serverErrText(text) {
   const body = tryJson(text);
   const msg = typeof body?.message === "string" ? body.message : typeof body?.error === "string" ? body.error : "";
-  const extra = typeof body?.existing === "string" ? ` (conflicts with an existing file: ${body.existing}\uFF09` : "";
+  const extra = typeof body?.existing === "string" ? ` (conflicts with an existing file: ${body.existing})` : "";
   return msg ? ` \u2014 ${msg}${extra}` : "";
 }
 function metaTransitionError(status, action, text) {
@@ -1800,7 +1800,7 @@ var WINDOWS_RESERVED = /* @__PURE__ */ new Set([
 ]);
 var InvalidVaultPathError = class extends Error {
   constructor(reason, shape) {
-    super(`The path provided by the remote is unsafe (${reason}\uFF0C${shape}), refusing to write it locally`);
+    super(`The path provided by the remote is unsafe (${reason}, ${shape}), refusing to write it locally`);
     this.reason = reason;
     this.shape = shape;
     this.name = "InvalidVaultPathError";
@@ -1995,7 +1995,7 @@ var LocalCommitter = class {
         } catch {
           this.log(`commit: FAILED to restore ${path} from recovery — the old content is still at ${recoveryPath}`);
           throw new CommitIntegrityError(
-            `The write failed and could not be rolled back; the old content is kept in the plugin's recovery directory (${req.operationId}\uFF09`
+            `The write failed and could not be rolled back; the old content is kept in the plugin's recovery directory (${req.operationId})`
           );
         }
       }
@@ -2504,7 +2504,7 @@ function assertMetaGeneration(ctx, path, decMetaGeneration, fingerprint) {
     if (tracked?.metaFingerprint === void 0 || tracked.metaFingerprint === fingerprint) {
       return "idempotent";
     }
-    const msg = `Two different contents at the same metadata generation (${path}\uFF1AmetaGeneration ${decMetaGeneration}), the server may be returning different results to different devices — sync stopped`;
+    const msg = `Two different contents at the same metadata generation (${path}: metaGeneration ${decMetaGeneration}), the server may be returning different results to different devices — sync stopped`;
     ctx.gate.markIntegrityError(msg);
     throw new MetaForkError(msg);
   }
@@ -2757,7 +2757,7 @@ async function keepBothVersions(ctx, path, localData) {
         reason: "The server pseudonym for this file has not been resolved in the metadata-encrypted vault"
       });
       ctx.notify(`Conflict deferred (the server pseudonym is not resolved yet): ${path}
-Local content was not modified; the next sync will retry automatically`);
+The local content was not modified; the next sync will retry automatically`);
       return null;
     }
     throw e;
@@ -3756,7 +3756,7 @@ async function applyMetaRename(ctx, realPath, pseudonym, sequence) {
   const bind = ctx.store.state.bootstrap;
   const keys = await ctx.e2ee.metaKeys();
   const dec = await decryptMeta(keys, meta.metaEnc, bind.remoteVaultId ?? "", pseudonym);
-  if (dec === null) throw new Error(`Cannot decrypt file metadata (${pseudonym}\uFF09`);
+  if (dec === null) throw new Error(`Cannot decrypt file metadata (${pseudonym})`);
   const fingerprint = await metaFingerprintOf(meta.metaEnc);
   if (assertMetaGeneration(ctx, realPath, dec.metaGeneration, fingerprint) === "idempotent") {
     return "skipped";
@@ -4128,9 +4128,10 @@ async function applyRemoteChange(ctx, change, note) {
         contentHash: change.hash,
         metaGeneration: change.metaGeneration,
         realPath: path,
-        reason: `Collides with an existing file on this platform (${collides}\uFF09`
+        reason: `Collides with an existing file on this platform (${collides})`
       });
-      ctx.notify(`Deferred: ${path} and the existing local ${collides} are the same file name on this platform\nRename it on any device and it will recover automatically`);
+      ctx.notify(`Deferred: ${path} and the existing local ${collides} is the same file name on this platform
+Rename it on any device and it recovers automatically`);
       return "blocked";
     }
   }
@@ -4149,7 +4150,7 @@ async function applyRemoteChange(ctx, change, note) {
       reason: "Remote file has the same name as a local folder"
     });
     ctx.notify(`Deferred: remote file has the same name as a local folder ${path}
-Move the folder aside and it will be filled in automatically`);
+It will be filled in automatically once that folder is moved out of the way`);
     return "blocked";
   }
   const tracked = ctx.store.get(path);
@@ -4173,7 +4174,7 @@ Move the folder aside and it will be filled in automatically`);
       ctx.store.markDeleted(path);
       ctx.store.setPendingDelete(path);
       ctx.notify(`Could not move to the trash, local file kept (it will not be re-uploaded): ${path}
-Delete it manually`);
+Please delete it manually`);
       return "applied";
     }
     ctx.store.markDeleted(path);
@@ -4724,7 +4725,7 @@ function notifyQuotaExceeded(ctx, path) {
   if (now - lastQuotaNoticeAt < 10 * 6e4) return;
   lastQuotaNoticeAt = now;
   ctx.notify(
-    `\u670D\u52A1\u5668\u4E0A\u7684\u8D26\u53F7\u5B58\u50A8\u914D\u989D\u5DF2\u7528\u5B8C\uFF1A\u300C${path}\u300D\u7B49\u4FEE\u6539\u6682\u65F6\u6CA1\u6709\u4E0A\u4F20\uFF08\u672C\u5730\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002\u5220\u9664\u4E0D\u9700\u8981\u7684\u6587\u4EF6\u6216\u6E05\u7406\u5386\u53F2\u7248\u672C\u540E\u4F1A\u81EA\u52A8\u7EE7\u7EED\uFF1B\u4E5F\u53EF\u4EE5\u8054\u7CFB\u7BA1\u7406\u5458\u8C03\u6574\u914D\u989D\u3002`
+    `The account's storage quota on the server is exhausted: "${path}" and similar changes have not been uploaded yet (local files are unaffected). Delete files you do not need or clean up old versions and it will continue automatically; you can also contact the administrator to adjust the quota.`
   );
 }
 async function pushUpsert(ctx, path) {
@@ -4735,7 +4736,7 @@ async function pushUpsert(ctx, path) {
   const data = await adapter.readBinary(path);
   if (import_obsidian3.Platform.isMobileApp && data.byteLength > MOBILE_LARGE_FILE_WARNING_BYTES && !warnedLargeFiles.has(path)) {
     warnedLargeFiles.add(path);
-    ctx.notify(`⚠ Large files may use a lot of memory when synced on mobile: ${path}\uFF08${Math.round(data.byteLength / (1 << 20))} MB\uFF09`);
+    ctx.notify(`⚠ Large files may use a lot of memory when synced on mobile: ${path}(${Math.round(data.byteLength / (1 << 20))} MB)`);
   }
   const hash = await sha256Hex(data);
   const tracked = ctx.store.get(path);
@@ -4769,7 +4770,7 @@ async function pushUpsert(ctx, path) {
             ctx.store.setPendingDelete(path);
             ctx.notify(
               `A stale copy of a deleted file was detected and will not be re-uploaded: ${path}
-(the content was deleted on another device; to restore it, edit and save it again, or delete the local file by hand)`
+(This content was deleted on another device; to restore it, edit and save it again, or delete the local file manually)`
             );
             return "skipped";
           }
@@ -4864,7 +4865,7 @@ async function resolveCanonicalCollision(ctx, path, data, localHash, err) {
       existingPath = dec.meta.path;
     } catch (metaErr) {
       if (metaErr instanceof E2eeLockedError) throw metaErr;
-      ctx.log(`collision: could not resolve the real path of the existing object (${existing}\uFF09\uFF1A${String(metaErr)}`);
+      ctx.log(`collision: could not resolve the real path of the existing object (${existing}): ${String(metaErr)}`);
       const kept = await keepBothVersions(ctx, path, data);
       return kept === null ? "skipped" : "conflict";
     }
@@ -4899,7 +4900,8 @@ The local version was saved as a copy`);
   }
   const renamed = await renameLocalAsideForCollision(ctx, path, existingPath);
   ctx.notify(
-    `File name ${path} collides with the synced ${existingPath} on some systems; on this one they are the same file;\n` + (renamed === null ? "Rename it manually before syncing" : `The local file was renamed to ${renamed} so both copies are kept`)
+    `File name ${path} collides with the synced ${existingPath} is treated as the same file on some systems;
+` + (renamed === null ? "Rename it manually before syncing" : `The local file was renamed to ${renamed} so both copies are kept`)
   );
   return "conflict";
 }
@@ -5064,7 +5066,7 @@ async function verifyCheckpointChain(ctx, serverHead) {
   const anchor = ctx.store.state.trustAnchor;
   if (anchor === null) return true;
   if (serverHead !== void 0 && serverHead < anchor.headSequence) {
-    const msg = `\u670D\u52A1\u5668\u5F53\u524D\u7684\u4ED3\u5E93\u6C34\u4F4D\uFF08${serverHead}\uFF09\u4F4E\u4E8E\u672C\u8BBE\u5907\u5DF2\u786E\u8BA4\u7684\u68C0\u67E5\u70B9\uFF08${anchor.headSequence}\uFF09\uFF1A\u670D\u52A1\u5668\u53EF\u80FD\u88AB\u56DE\u9000\u5230\u4E86\u65E7\u72B6\u6001\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u540C\u6B65`;
+    const msg = `The server's current vault head (${serverHead}) is lower than the checkpoint this device has confirmed (${anchor.headSequence}): the server may have been rolled back to an old state, auto-sync stopped`;
     ctx.gate.markIntegrityError(msg);
     ctx.notify(msg);
     ctx.log(`checkpoint: rejected (head ${serverHead} < anchor ${anchor.headSequence})`);
@@ -5191,7 +5193,7 @@ async function verifyInheritedTrust(ctx, server) {
   if (server.headSequence < a.headSequence) {
     return rejected(
       "rollback",
-      `\u670D\u52A1\u5668\u73B0\u5728\u7ED9\u51FA\u7684\u4ED3\u5E93\u72B6\u6001\uFF08\u4F4D\u7F6E ${server.headSequence}\uFF09\u6BD4\u53D1\u884C\u8BBE\u5907\u5DF2\u7ECF\u786E\u8BA4\u8FC7\u7684\u68C0\u67E5\u70B9\uFF08\u4F4D\u7F6E ${a.headSequence}\uFF09\u66F4\u65E7\uFF1A\u670D\u52A1\u5668\u53EF\u80FD\u88AB\u56DE\u9000\u5230\u4E86\u65E7\u5907\u4EFD\u3002\u5DF2\u505C\u6B62\uFF0C\u672C\u8BBE\u5907\u4E00\u4E2A\u6587\u4EF6\u90FD\u6CA1\u6709\u5199\u3002`
+      `The vault state the server gives now (position ${server.headSequence}) is older than the checkpoint the issuing device has confirmed (position ${a.headSequence}): the server may have been rolled back to an old backup. Stopped — not a single file was written on this device.`
     );
   }
   let bundle;
@@ -5212,7 +5214,7 @@ async function verifyInheritedTrust(ctx, server) {
   if (bundle.conflicting.length > 1) {
     return rejected(
       "fork",
-      `\u670D\u52A1\u5668\u4E0A\u540C\u4E00\u4E2A\u4F4D\u7F6E\u5B58\u5728 ${bundle.conflicting.length} \u4EFD\u4E92\u4E0D\u76F8\u540C\u7684\u5DF2\u7B7E\u540D\u72B6\u6001\uFF1A\u5B83\u53EF\u80FD\u5BF9\u4E0D\u540C\u8BBE\u5907\u5C55\u793A\u4E86\u4E0D\u540C\u7684\u5386\u53F2\u3002`
+      `At the same position on the server there are ${bundle.conflicting.length} different signed states: it may be showing different devices different histories.`
     );
   }
   let anchor = {
@@ -5245,13 +5247,13 @@ async function verifyInheritedTrust(ctx, server) {
   if (!sawAnchor) {
     return rejected(
       "anchor-missing",
-      `\u670D\u52A1\u5668\u4E0A\u627E\u4E0D\u5230\u53D1\u884C\u8BBE\u5907\u5DF2\u7ECF\u786E\u8BA4\u8FC7\u7684\u68C0\u67E5\u70B9\uFF08\u4F4D\u7F6E ${a.headSequence}\uFF09\uFF1A\u670D\u52A1\u5668\u7684\u5386\u53F2\u53EF\u80FD\u88AB\u56DE\u9000\u6216\u66FF\u6362\u8FC7\u3002`
+      `The server does not have the checkpoint the issuing device has confirmed (position ${a.headSequence}): the server's history may have been rolled back or replaced.`
     );
   }
   if (anchor.headSequence > server.headSequence) {
     return rejected(
       "rollback",
-      `\u670D\u52A1\u5668\u58F0\u79F0\u7684\u4ED3\u5E93\u4F4D\u7F6E\uFF08${server.headSequence}\uFF09\u4F4E\u4E8E\u5B83\u81EA\u5DF1\u4FDD\u5B58\u7684\u5DF2\u7B7E\u540D\u68C0\u67E5\u70B9\uFF08${anchor.headSequence}\uFF09\uFF1A\u72B6\u6001\u88AB\u56DE\u9000\u4E86\u3002`
+      `The vault position the server claims (${server.headSequence}) is lower than the signed checkpoint it keeps itself (${anchor.headSequence}): the state was rolled back.`
     );
   }
   return { kind: "verified", anchor, chain, verifiedHead: anchor.headSequence, extended, receivedAt: pending.receivedAt };
@@ -5263,7 +5265,7 @@ function adoptVerifiedInheritedTrust(ctx, verdict, ownDeviceId, ownPublicKey) {
     updatedAt: Date.now()
   };
   ctx.store.state.checkpointChain = [...verdict.chain].slice(-64);
-  ctx.log(`checkpoint: \u5DF2\u91C7\u7EB3\u6838\u9A8C\u901A\u8FC7\u7684\u914D\u5BF9\u7EE7\u627F\u951A\uFF08head ${verdict.verifiedHead}\uFF0C\u6CBF\u670D\u52A1\u5668\u5386\u53F2\u524D\u8FDB ${verdict.extended} \u6B65\uFF09`);
+  ctx.log(`checkpoint: adopted the verified pairing inheritance anchor (head ${verdict.verifiedHead}, advanced ${verdict.extended} steps along the server history)`);
 }
 
 // src/bootstrap/bootstrap-manager.ts
@@ -5459,7 +5461,7 @@ async function bootstrapRemoteWins(ctx, pre, onProgress) {
       ctx.store.markDeleted(path);
       ctx.store.setPendingDelete(path);
       ctx.notify(`Could not move to the trash, local file kept (it will not be re-uploaded): ${path}
-Delete it manually`);
+Please delete it manually`);
     }
   }
   completeBootstrap(ctx, pre, "remote-wins");
@@ -5691,7 +5693,7 @@ var EnableE2eeModal = class extends import_obsidian4.Modal {
       btn.setText("Migrating…");
       try {
         const migrated = await this.onEnable(pw1.value, (p) => {
-          progressEl.setText(`Encrypting migration ${p.done}/${p.total}\uFF1A${p.current}`);
+          progressEl.setText(`Encrypting migration ${p.done}/${p.total}: ${p.current}`);
         });
         new import_obsidian4.Notice(this.copy?.success?.(migrated) ?? `E2EE enabled, migrated ${migrated} files from remote ✓`, 1e4);
         this.close();
@@ -5868,7 +5870,7 @@ function requireSyncSafe(ctx, action) {
   if (block === null) return;
   ctx.log(`blocked ${action}: ${block.reason}`);
   if (block.reason === "key-locked") throw new E2eeLockedError();
-  throw new SyncBlockedError(block.reason, `Cannot ${action}\uFF1A${block.message}`);
+  throw new SyncBlockedError(block.reason, `Cannot ${action}: ${block.message}`);
 }
 
 // src/crypto/migration.ts
@@ -6155,17 +6157,17 @@ async function verifyMigrationClientSide(ctx, keys, bind, cutoffSequence, onProg
     }
     if (f.metaGeneration !== void 0 && dec.metaGeneration !== f.metaGeneration) {
       failures.push(
-        `${f.fileId.slice(0, 8)}: metaGeneration mismatch (in ciphertext ${dec.metaGeneration} vs server ${f.metaGeneration}\uFF09`
+        `${f.fileId.slice(0, 8)}: metaGeneration mismatch (in ciphertext ${dec.metaGeneration} vs server ${f.metaGeneration})`
       );
     }
     if (f.envelopeVersion !== void 0 && f.envelopeVersion < 3) {
-      failures.push(`${f.fileId.slice(0, 8)}: content is still an old envelope (LSE${f.envelopeVersion || "?"}\uFF09`);
+      failures.push(`${f.fileId.slice(0, 8)}: content is still an old envelope (LSE${f.envelopeVersion || "?"})`);
     }
     if (failures.length >= 20) break;
   }
   if (failures.length > 0) {
     throw new Error(
-      `Migration re-verification failed (${failures.length} items), aborted without any erasure; the migration can continue or be abandoned. First few:${failures.slice(0, 10).join("\uFF1B")}`
+      `Migration re-verification failed (${failures.length} items), aborted without any erasure; the migration can continue or be abandoned. First few:${failures.slice(0, 10).join("; ")}`
     );
   }
   ctx.log(`client-side migration verification passed: ${snap.files.length} objects`);
@@ -6336,7 +6338,7 @@ function replaceBlock(ctx, job, permit) {
   return null;
 }
 function blockedError(block) {
-  return new ReplaceJobError(`\u5DF2\u505C\u6B62\uFF0C\u6CA1\u6709\u5199\u5165\uFF1A${block.message}`, "blocked", block.reason);
+  return new ReplaceJobError(`Stopped, nothing was written: ${block.message}`, "blocked", block.reason);
 }
 function openReplacePermit(ctx, job) {
   const block = replaceBlock(ctx, job);
@@ -6357,7 +6359,7 @@ async function ensureDir(ctx, dir) {
 }
 async function writeRecoveryFile(ctx, path, data) {
   const root = `${ctx.pluginDir()}/replace-recovery/`;
-  if (!path.startsWith(root) || path.includes("..")) throw new Error(`\u6062\u590D\u70B9\u8DEF\u5F84\u8D8A\u754C\uFF1A${path}`);
+  if (!path.startsWith(root) || path.includes("..")) throw new Error(`Restore point path out of bounds: ${path}`);
   await ctx.app.vault.adapter.writeBinary(path, data);
 }
 function serverPseudonymOf2(f) {
@@ -6388,7 +6390,7 @@ function jobIdNow() {
 async function planReplaceRemote(ctx, opts) {
   if (ctx.e2ee.needsUnlock) throw new E2eeLockedError();
   const block = replaceBlock(ctx, { bootstrapContext: opts.bootstrapContext });
-  if (block !== null) throw new ReplaceJobError(`\u65E0\u6CD5\u751F\u6210\u9884\u89C8\uFF1A${block.message}`, "blocked", block.reason);
+  if (block !== null) throw new ReplaceJobError(`Cannot generate the preview: ${block.message}`, "blocked", block.reason);
   if (ctx.store.conflictPaths().length > 0) {
     throw new ReplaceJobError("There are unresolved sync conflicts: resolve them before generating the replace preview.", "conflicts-pending");
   }
@@ -6497,14 +6499,14 @@ function confirmPhrase(job) {
 }
 function confirmReplaceJob(job, typed, now) {
   if (job.state !== "planned") return { ok: false, reason: "The job state does not allow confirmation" };
-  if (typed.trim() !== confirmPhrase(job)) return { ok: false, reason: `\u8BF7\u539F\u6837\u8F93\u5165\u300C${confirmPhrase(job)}\u300D` };
+  if (typed.trim() !== confirmPhrase(job)) return { ok: false, reason: `Type exactly "${confirmPhrase(job)}"` };
   job.state = "confirmed";
   job.confirmedAt = now;
   return { ok: true };
 }
 function confirmReplaceJobChecked(ctx, job, typed, now) {
   const block = replaceBlock(ctx, job);
-  if (block !== null) return { ok: false, reason: `\u65E0\u6CD5\u786E\u8BA4\uFF1A${block.message}` };
+  if (block !== null) return { ok: false, reason: `Cannot confirm: ${block.message}` };
   return confirmReplaceJob(job, typed, now);
 }
 async function saveRecoveryPoint(ctx, job, onProgress, permit) {
@@ -6535,18 +6537,18 @@ async function saveRecoveryPoint(ctx, job, onProgress, permit) {
     }
     const dl = await ctx.client.download(it.serverPath ?? it.path);
     if (dl.revision !== it.expectedRevision || it.remoteHash && dl.hash !== it.remoteHash) {
-      throw new ReplaceJobError(`\u4FDD\u5B58\u6062\u590D\u70B9\u65F6\u53D1\u73B0\u8FDC\u7AEF\u5DF2\u53D8\u5316\uFF08${it.path}\uFF09\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8`, "snapshot-failed");
+      throw new ReplaceJobError(`The remote changed while the restore point was being saved (${it.path}), please preview again`, "snapshot-failed");
     }
     const hash = await sha256Hex(dl.data);
     if (dl.hash && hash !== dl.hash) {
-      throw new ReplaceJobError(`\u4FDD\u5B58\u6062\u590D\u70B9\u65F6\u5185\u5BB9\u6821\u9A8C\u5931\u8D25\uFF08${it.path}\uFF09`, "snapshot-failed");
+      throw new ReplaceJobError(`Content verification failed while saving the restore point (${it.path})`, "snapshot-failed");
     }
     let decoded;
     try {
       decoded = await decodeSnapshot(ctx, it.path, { ...dl, fileId: dl.fileId ?? it.fileId });
     } catch (e) {
       throw new ReplaceJobError(
-        `\u6062\u590D\u70B9\u65E0\u6CD5\u89E3\u5BC6\u6821\u9A8C\uFF08${it.path}\uFF09\uFF1A${e instanceof Error ? e.message : String(e)}`,
+        `The restore point could not be decrypted and verified (${it.path}): ${e instanceof Error ? e.message : String(e)}`,
         "snapshot-failed"
       );
     }
@@ -6554,7 +6556,7 @@ async function saveRecoveryPoint(ctx, job, onProgress, permit) {
     await writeRecoveryFile(ctx, `${dir}/${name}`, dl.data);
     const back = await adapter.readBinary(`${dir}/${name}`);
     if (await sha256Hex(back) !== hash) {
-      throw new ReplaceJobError(`\u6062\u590D\u70B9\u5199\u5165\u6821\u9A8C\u5931\u8D25\uFF08${it.path}\uFF09`, "snapshot-failed");
+      throw new ReplaceJobError(`Restore point write verification failed (${it.path})`, "snapshot-failed");
     }
     it.snapshotFile = name;
     it.snapshotHash = hash;
@@ -6588,13 +6590,13 @@ function markStale(job, it, reason) {
   it.status = "stale";
   it.error = reason;
   job.state = "paused_stale";
-  job.staleReason = `${it.path}\uFF1A${reason}`;
+  job.staleReason = `${it.path}: ${reason}`;
 }
 async function snapshotDecoded(ctx, job, it) {
   const parent = job.parentJobId ?? job.jobId;
   const raw = await ctx.app.vault.adapter.readBinary(`${recoveryDir(ctx, parent)}/${it.snapshotFile}`);
   if (it.snapshotHash && await sha256Hex(raw) !== it.snapshotHash) {
-    throw new ReplaceJobError(`\u6062\u590D\u70B9\u6587\u4EF6\u5DF2\u635F\u574F\uFF08${it.path}\uFF09`, "snapshot-failed");
+    throw new ReplaceJobError(`The restore point file is corrupted (${it.path})`, "snapshot-failed");
   }
   const dl = await decodeSnapshot(ctx, it.path, {
     data: raw,
@@ -6715,7 +6717,7 @@ async function runReplaceJob(ctx, job, onProgress, permit) {
   }
   if (foreign > 0) {
     job.state = "paused_stale";
-    job.staleReason = `\u9884\u89C8\u4E4B\u540E\u8FDC\u7AEF\u6709 ${foreign} \u6761\u4E0D\u662F\u672C\u4F5C\u4E1A\u5199\u5165\u7684\u53D8\u66F4\uFF08\u5176\u4ED6\u8BBE\u5907\u6216\u7F51\u9875\uFF09\uFF1A\u8BF7\u91CD\u65B0\u9884\u89C8\uFF0C\u786E\u8BA4\u540E\u518D\u7EE7\u7EED`;
+    job.staleReason = `After the preview the remote has ${foreign} changes that this job did not write (another device or the web app): please preview again and confirm before continuing`;
     await persistJob(ctx, job);
     return summarize(job);
   }
@@ -6946,7 +6948,7 @@ async function runUpsert(ctx, job, it, permit) {
   let out;
   let base = it.expectedRevision;
   for (let round = 0; out === void 0; round++) {
-    if (round > 2) throw new Error(`\u5185\u90E8\u9519\u8BEF\uFF1A${it.path} \u7684\u6062\u590D\u4E0E\u4E0A\u4F20\u6CA1\u6709\u6536\u655B`);
+    if (round > 2) throw new Error(`Internal error: ${it.path} — the restore and the upload did not converge`);
     if (it.restore !== void 0 && it.restore.phase === "requested") {
       const r = await performRestore(ctx, job, it, permit);
       if (r === "stale") return "stale";
@@ -7192,11 +7194,11 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
         vaultName: this.opts.vaultName,
         vaultChoice: this.opts.vaultChoice,
         bootstrapContext: this.opts.bootstrapContext,
-        onProgress: (p) => status.setText(`\u6BD4\u8F83\u4E2D ${p.done}/${p.total}\uFF1A${p.current}`)
+        onProgress: (p) => status.setText(`Comparing ${p.done}/${p.total}: ${p.current}`)
       });
       this.renderPreview(job);
     } catch (e) {
-      status.setText(`\u65E0\u6CD5\u751F\u6210\u9884\u89C8\uFF1A${e instanceof Error ? e.message : String(e)}`);
+      status.setText(`Cannot generate the preview: ${e instanceof Error ? e.message : String(e)}`);
       btn.disabled = false;
     } finally {
       this.busy = false;
@@ -7208,7 +7210,7 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
       await refreshReverseWatermark(this.ctx, rev);
       this.renderPreview(rev);
     } catch (e) {
-      status.setText(`\u65E0\u6CD5\u751F\u6210\u56DE\u6EDA\uFF1A${e instanceof Error ? e.message : String(e)}`);
+      status.setText(`Cannot generate the rollback: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   renderPreview(job) {
@@ -7216,7 +7218,7 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
     contentEl.empty();
     const reverse = job.kind === "reverse";
     contentEl.createEl("p", {
-      text: reverse ? "Rollback preview: restores the remote to the state before the last replace. This device then follows the restored remote; local copies that will be replaced are backed up to the recovery directory first." : `\u5DEE\u5F02\u9884\u89C8\uFF08\u76EE\u6807\u4ED3\u5E93\u300C${job.vaultName || "Default Vault"}\u300D\uFF09\uFF1A`
+      text: reverse ? "Rollback preview: restores the remote to the state before the last replace. This device then follows the restored remote; local copies that will be replaced are backed up to the recovery directory first." : `Diff preview (target vault "${job.vaultName || "Default Vault"}"):`
     });
     const grid = contentEl.createDiv({ cls: "litesync-plan-counts" });
     const cell = (label, n) => {
@@ -7233,7 +7235,7 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
     const shown = job.items.filter((i) => i.action !== "keep");
     if (shown.length === 0) list.setText("Both sides already match — there are no files to change.");
     for (const it of shown.slice(0, 300)) list.createDiv({ text: `${LABEL[it.action]} \xB7 ${it.path}` });
-    if (shown.length > 300) list.createDiv({ text: `\u2026\u8FD8\u6709 ${shown.length - 300} \u9879` });
+    if (shown.length > 300) list.createDiv({ text: `…and ${shown.length - 300} more items` });
     if (shown.length === 0) {
       const footer2 = contentEl.createDiv({ cls: "litesync-resolver-footer" });
       footer2.createEl("button", { text: "Close", cls: "mod-cta" }).onclick = () => this.close();
@@ -7249,7 +7251,7 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
       return;
     }
     const phrase = confirmPhrase(job);
-    contentEl.createEl("p", { text: `\u786E\u8BA4\u8981\u6267\u884C\uFF0C\u8BF7\u8F93\u5165\u300C${phrase}\u300D\uFF1A` });
+    contentEl.createEl("p", { text: `To confirm, type "${phrase}":` });
     const input = contentEl.createEl("input", { type: "text", cls: "litesync-modal-input" });
     input.setAttribute("autocomplete", "off");
     const status = contentEl.createDiv({ cls: "litesync-history-meta" });
@@ -7279,12 +7281,12 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
     const caps = replaceCapabilities(job, this.opts.executionEnabled);
     const done = job.items.filter((i) => i.status === "done").length;
     contentEl.createEl("p", {
-      text: `\u6709\u4E00\u4E2A\u672A\u5B8C\u6210\u7684${job.kind === "reverse" ? "Roll Back" : "Replace"}\u4F5C\u4E1A\uFF08\u5DF2\u5B8C\u6210 ${done}/${job.items.length} \u9879\uFF09\u3002\u5728\u4F60\u7EE7\u7EED\u6216\u653E\u5F03\u4E4B\u524D\uFF0C\u666E\u901A\u540C\u6B65\u4FDD\u6301\u6682\u505C\u3002\u7EE7\u7EED\u6267\u884C\u4F1A\u6CBF\u7528\u540C\u4E00\u6279\u5E42\u7B49\u952E\uFF0C\u5DF2\u5B8C\u6210\u7684\u4E0D\u4F1A\u91CD\u590D\u5199\u5165\u3002`
+      text: `There is an unfinished ${job.kind === "reverse" ? "Roll Back" : "Replace"} job (${done}/${job.items.length} items done). Normal sync stays paused until you continue or abandon it. Continuing reuses the same batch of idempotency keys, so completed items are not written again.`
     });
     const lastError = job.staleReason ?? job.items.find((i) => i.error)?.error;
     contentEl.createEl("p", {
       cls: "litesync-history-meta",
-      text: `\u4F5C\u4E1A\u72B6\u6001\uFF1A${job.state}` + (lastError ? `\uFF1B\u6700\u8FD1\u4E00\u6B21\u4E2D\u65AD\u539F\u56E0\uFF1A${lastError}` : "") + `\uFF1B\u6062\u590D\u70B9\uFF1A${recoveryDir(this.ctx, job.parentJobId ?? job.jobId)}`
+      text: `Job status: ${job.state}` + (lastError ? `; last interruption reason: ${lastError}` : "") + `; restore point: ${recoveryDir(this.ctx, job.parentJobId ?? job.jobId)}`
     });
     if (!caps.resume) {
       contentEl.createEl("p", {
@@ -7325,7 +7327,7 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
     this.opts.holdSync();
     const show = (p) => {
       const what = p.phase === "snapshot" ? "Save Restore Point" : p.phase === "verify" ? "Review Remote Changes" : "Run";
-      status.setText(p.total ? `${what} ${p.done}/${p.total}${p.current ? `\uFF1A${p.current}` : ""}` : `${what}\u2026`);
+      status.setText(p.total ? `${what} ${p.done}/${p.total}${p.current ? `: ${p.current}` : ""}` : `${what}\u2026`);
     };
     try {
       await this.opts.beforeResume?.();
@@ -7342,9 +7344,9 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
       this.renderStale(job, r.reason ?? "");
     } catch (e) {
       if (e instanceof ReplaceJobError && e.code === "blocked") {
-        status.setText(`${e.message}\u3002\u5904\u7406\u597D\u4E4B\u540E\u53EF\u4EE5\u7EE7\u7EED\uFF08\u5DF2\u5B8C\u6210\u7684\u4E0D\u4F1A\u91CD\u590D\uFF0C\u6062\u590D\u70B9\u5B8C\u597D\uFF09\u3002`);
+        status.setText(`${e.message}. Once that is fixed you can continue (completed items are not repeated, the restore point is intact).`);
       } else {
-        status.setText(`\u6267\u884C\u4E2D\u65AD\uFF08\u53EF\u7A0D\u540E\u7EE7\u7EED\uFF0C\u5DF2\u5B8C\u6210\u7684\u4E0D\u4F1A\u91CD\u590D\uFF09\uFF1A${e instanceof Error ? e.message : String(e)}`);
+        status.setText(`Execution interrupted (you can continue later, completed items are not repeated): ${e instanceof Error ? e.message : String(e)}`);
       }
       btn.disabled = false;
       btn.setText("Continue");
@@ -7357,11 +7359,11 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
     contentEl.empty();
     const c = job.counts;
     contentEl.createEl("p", {
-      text: job.kind === "reverse" ? "Rollback complete: the remote is restored to the state before the replace. This device follows the remote in the next sync; the local copies that were replaced are backed up." : `\u66FF\u6362\u5B8C\u6210\uFF1A\u8986\u76D6 ${c.update}\u3001\u5220\u9664 ${c.delete}\u3001\u65B0\u5EFA ${c.create}\u3002\u5176\u4ED6\u8BBE\u5907\u4E0B\u6B21\u540C\u6B65\u65F6\u4F1A\u6536\u5230\u8FD9\u4E9B\u53D8\u5316\u3002`
+      text: job.kind === "reverse" ? "Rollback complete: the remote is restored to the state before the replace. This device follows the remote in the next sync; the local copies that were replaced are backed up." : `Replace complete: overwritten ${c.update}, deleted ${c.delete}, created ${c.create}. Other devices will receive these changes on their next sync.`
     });
     contentEl.createEl("p", {
       cls: "litesync-history-meta",
-      text: `\u6062\u590D\u70B9\u4E0E\u5907\u4EFD\u4FDD\u5B58\u5728\u63D2\u4EF6\u76EE\u5F55\uFF1A${recoveryDir(this.ctx, job.kind === "reverse" ? job.jobId : job.jobId)}`
+      text: `The restore point and backups are kept in the plugin directory: ${recoveryDir(this.ctx, job.kind === "reverse" ? job.jobId : job.jobId)}`
     });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
     if (job.kind === "local-replace-remote") {
@@ -7377,7 +7379,7 @@ var ReplaceRemoteModal = class extends import_obsidian6.Modal {
     const done = job.items.filter((i) => i.status === "done").length;
     contentEl.createEl("p", {
       cls: "litesync-history-meta",
-      text: `\u5DF2\u5B8C\u6210 ${done}/${job.items.length} \u9879\uFF08\u4FDD\u7559\uFF09\u3002\u8BF7\u91CD\u65B0\u751F\u6210\u9884\u89C8\u786E\u8BA4\u5269\u4F59\u5DEE\u5F02\uFF1B\u4E5F\u53EF\u4EE5\u56DE\u6EDA\u5DF2\u5B8C\u6210\u7684\u90E8\u5206\u3002`
+      text: `Completed ${done}/${job.items.length} items (kept). Please generate the preview again to confirm the remaining differences; you can also roll back the completed part.`
     });
     const status = contentEl.createDiv({ cls: "litesync-history-meta" });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
@@ -7481,7 +7483,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
         if (radio.checked) selected = v.id;
       };
       label.appendText(
-        ` ${v.name || v.id}\uFF08${v.fileCount} files · ${fmtBytes(v.bytesUsed)}\uFF09` + (v.current ? " · Current" : "")
+        ` ${v.name || v.id}(${v.fileCount} files · ${fmtBytes(v.bytesUsed)})` + (v.current ? " · Current" : "")
       );
     }
     const createRow = contentEl.createDiv({ cls: "litesync-history-meta" });
@@ -7598,7 +7600,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
     }
     const n = pre.localPaths.length;
     contentEl.createEl("p", {
-      text: n === 0 ? "The remote is an encrypted empty vault and there are no local files either. You have already unlocked it with the vault password, so you can finish joining; new notes created later sync as ciphertext." : `\u8FDC\u7AEF\u662F\u4E00\u4E2A\u5DF2\u52A0\u5BC6\u7684\u7A7A\u4ED3\u5E93\u3002\u5DF2\u7ECF\u7528\u4ED3\u5E93\u5BC6\u7801\u89E3\u9501\uFF1A\u5B8C\u6210\u63A5\u5165\u540E\uFF0C\u672C\u8BBE\u5907\u7684 ${n} \u4E2A\u6587\u4EF6\u5C06\u7528\u8FD9\u4E2A\u4ED3\u5E93\u73B0\u6709\u7684\u5BC6\u94A5\u52A0\u5BC6\u4E0A\u4F20\uFF0C\u4F5C\u4E3A\u8FDC\u7AEF\u7684\u521D\u59CB\u5185\u5BB9\u3002`
+      text: n === 0 ? "The remote is an encrypted empty vault and there are no local files either. You have already unlocked it with the vault password, so you can finish joining; new notes created later sync as ciphertext." : `The remote is an encrypted empty vault. You have already unlocked it with the vault password: after you finish joining, this device's ${n} files will be uploaded encrypted with this vault's existing key, as the remote's initial content.`
     });
     contentEl.createEl("p", {
       cls: "litesync-history-meta",
@@ -7619,7 +7621,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
         throw new Error("The remote changed in the meantime (it has files now, or the encryption state differs); nothing was changed. Click \"Maybe later\" and open the setup wizard again");
       }
       await bootstrapLocalInit(this.ctx, fresh);
-      new import_obsidian7.Notice(n === 0 ? "Joined this encrypted vault ✓" : `\u5DF2\u63A5\u5165\uFF0C\u6B63\u5728\u4EE5\u5BC6\u6587\u4E0A\u4F20 ${n} files from remote ✓`);
+      new import_obsidian7.Notice(n === 0 ? "Joined this encrypted vault ✓" : `Joined, uploading as ciphertext ${n} files from remote ✓`);
     });
     f.createEl("button", { text: "Maybe later" }).onclick = () => this.close();
   }
@@ -7780,7 +7782,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
     }
     if (this.linkVault) {
       const row = contentEl.createDiv({ cls: "litesync-history-meta litesync-wizard-target" });
-      row.appendText(`\u76EE\u6807\u4ED3\u5E93\uFF1A\u300C${this.linkVault.name}\u300D\uFF08\u6765\u81EA\u8FDE\u63A5\u94FE\u63A5\uFF0C\u8FDE\u63A5\u524D\u5DF2\u6838\u5BF9\uFF09`);
+      row.appendText(`Target vault: "${this.linkVault.name}" (from the connection link, verified before connecting)`);
       const other = row.createEl("button", { text: "Choose Another Vault…" });
       other.onclick = () => {
         if (this.busy) return;
@@ -7792,7 +7794,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
     if (pre.inheritedTrust?.kind === "verified") {
       contentEl.createDiv({
         cls: "litesync-history-meta",
-        text: "The inherited checkpoint was verified: the server state is not older than the one the issuing device confirmed, and the checkpoint chain links up" + (pre.inheritedTrust.extended > 0 ? `\uFF08\u4E4B\u540E\u7684 ${pre.inheritedTrust.extended} \u4EFD\u7B7E\u540D\u68C0\u67E5\u70B9\u4E5F\u5DF2\u9010\u4E00\u9A8C\u8BC1\uFF0C\u5DF2\u786E\u8BA4\u5230\u4F4D\u7F6E ${pre.inheritedTrust.verifiedHead}\uFF09\u3002` : "\u3002")
+        text: "The inherited checkpoint was verified: the server state is not older than the one the issuing device confirmed, and the checkpoint chain links up" + (pre.inheritedTrust.extended > 0 ? `(the following ${pre.inheritedTrust.extended} signed checkpoints were also verified one by one, confirmed up to position ${pre.inheritedTrust.verifiedHead}).` : ".")
       });
     }
     contentEl.createDiv({
@@ -7831,7 +7833,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
       }
     };
     const onProgress = (p) => {
-      progressEl.setText(`Processing ${p.done}/${p.total}\uFF1A${p.current}`);
+      progressEl.setText(`Processing ${p.done}/${p.total}: ${p.current}`);
     };
     if (scenario === "both-empty" || scenario === "local-only") {
       const init = emptyRemoteInit({
@@ -7870,13 +7872,13 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
         const btn = footer.createEl("button", { text: "Download to This Device", cls: "mod-cta" });
         btn.onclick = () => void run(btn, "Download", async () => {
           await bootstrapRemoteWins(this.ctx, pre, onProgress);
-          new import_obsidian7.Notice(`\u5DF2\u4E0B\u8F7D ${pre.remoteFiles.length} \u4E2A\u6587\u4EF6\u5230\u672C\u673A \u2713`);
+          new import_obsidian7.Notice(`Downloaded ${pre.remoteFiles.length} files to this device ✓`);
         });
         break;
       }
       case "both": {
         contentEl.createEl("p", {
-          text: `The current vault already contains ${pre.localPaths.length} files, and the remote already has ${pre.remoteFiles.length} \u4E2A\u6587\u4EF6\u3002\u8BF7\u9009\u62E9\u9996\u6B21\u540C\u6B65\u65B9\u5F0F\uFF1A`
+          text: `The current vault already contains ${pre.localPaths.length} files, and the remote already has ${pre.remoteFiles.length} files. Choose how to sync first:`
         });
         const remoteOnly = pre.remoteFiles.length - pre.commonCount;
         const localOnly = pre.localPaths.length - pre.commonCount;
@@ -7884,13 +7886,13 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
         optB.createDiv({ cls: "litesync-hunk-label", text: "Merge Local and Remote (Recommended)" });
         optB.createDiv({
           cls: "litesync-history-meta",
-          text: `\u4E24\u8FB9\u6570\u636E\u90FD\u4E0D\u4E22\uFF1A\u8FDC\u7AEF\u72EC\u6709\u7684 ${remoteOnly} \u4E2A\u4E0B\u8F7D\u5230\u672C\u5730\u3001\u672C\u5730\u72EC\u6709\u7684 ${localOnly} \u4E2A\u4E0A\u4F20\uFF1B\u540C\u8DEF\u5F84\u7684 ${pre.commonCount} \u4E2A\u5185\u5BB9\u76F8\u540C\u5373\u76F4\u63A5\u5BF9\u9F50\uFF0C\u4E0D\u540C\u7684 Markdown \u8FDB\u5165\u51B2\u7A81\u89E3\u51B3\u5668\uFF08\u6CA1\u6709\u5171\u540C\u7956\u5148\u65F6\u4E0D\u5F3A\u884C\u5408\u5E76\uFF09\uFF0C\u5176\u4ED6\u6587\u4EF6\u4FDD\u7559\u4E24\u4E2A\u7248\u672C\u3002`
+          text: `Neither side loses data: the ${remoteOnly} files that only exist on the remote are downloaded to this device, the ${localOnly} files that only exist locally are uploaded; the ${pre.commonCount} files at the same path are aligned directly when their content matches, differing Markdown goes to the conflict resolver (it is not force-merged without a common ancestor), and other files keep both versions.`
         });
         const btnB = optB.createEl("button", { text: "Merge Local and Remote", cls: "mod-cta" });
         btnB.onclick = () => void run(btnB, "Merge", async () => {
           const r = await bootstrapMerge(this.ctx, pre, onProgress);
           new import_obsidian7.Notice(
-            `Merge complete ✓ downloaded ${r.downloaded}, uploaded ${r.uploaded}` + (r.conflicts > 0 ? `\u3001${r.conflicts} conflicts pending (see the status bar)` : ""),
+            `Merge complete ✓ downloaded ${r.downloaded}, uploaded ${r.uploaded}` + (r.conflicts > 0 ? `, ${r.conflicts} conflicts pending (see the status bar)` : ""),
             1e4
           );
         });
@@ -7898,7 +7900,7 @@ var BootstrapWizardModal = class extends import_obsidian7.Modal {
         optA.createDiv({ cls: "litesync-hunk-label", text: "Restore Local from Remote (Remote Replaces Local)" });
         optA.createDiv({
           cls: "litesync-history-meta",
-          text: `\u672C\u8BBE\u5907\u7684\u540C\u6B65\u8303\u56F4\u4EE5\u8FDC\u7AEF\u4E3A\u51C6\uFF1A\u4E0B\u8F7D\u8FDC\u7AEF\u72EC\u6709\u7684 ${remoteOnly} \u4E2A\uFF1B\u540C\u8DEF\u5F84\u7684 ${pre.commonCount} \u4E2A\u4E2D\u5185\u5BB9\u4E0D\u540C\u7684\u4EE5\u8FDC\u7AEF\u8986\u76D6\uFF1B\u672C\u5730\u72EC\u6709\u7684 ${localOnly} \u4E2A\u79FB\u9664\u3002\u88AB\u8986\u76D6\u6216\u79FB\u9664\u7684\u672C\u5730\u6587\u4EF6\u5148\u8FDB\u5165\u56DE\u6536\u7AD9\uFF08Obsidian \u7684 .trash \u6216\u7CFB\u7EDF\u56DE\u6536\u7AD9\uFF09\uFF0C\u56DE\u6536\u5931\u8D25\u5C31\u4FDD\u7559\u5E76\u505C\u6B62\uFF0C\u4E0D\u4F1A\u6C38\u4E45\u5220\u9664\u3002`
+          text: `This device's sync scope follows the remote: the ${remoteOnly} files that only exist on the remote are downloaded; of the ${pre.commonCount} files at the same path, those with different content are overwritten by the remote; the ${localOnly} files that only exist locally are removed. Overwritten or removed local files first go to the trash (Obsidian's .trash or the system trash); if the move to the trash fails they are kept and the sync stops — nothing is permanently deleted.`
         });
         const btnA = optA.createEl("button", { text: "Restore This Device from Remote" });
         btnA.onclick = () => void run(btnA, "Restore", async () => {
@@ -8086,7 +8088,7 @@ var ConflictListModal = class extends import_obsidian9.Modal {
         cls: "litesync-history-meta",
         text: `Found at ${new Date(pending.createdAt).toLocaleString()}`
       });
-      item.createEl("button", { text: "Process", attr: { "aria-label": `\u5904\u7406 ${path} \u7684\u51B2\u7A81` } });
+      item.createEl("button", { text: "Process", attr: { "aria-label": `Resolve the conflict in ${path}` } });
       item.onclick = () => {
         this.close();
         new ResolverModal(this.ctx, path).open();
@@ -8160,7 +8162,7 @@ var ResolverModal = class extends import_obsidian9.Modal {
           this.loaded.localHash,
           this.loaded.remoteGeneration
         );
-        new import_obsidian9.Notice(`\u51B2\u7A81\u5DF2\u81EA\u52A8\u6D88\u9664\uFF1A${this.path}`);
+        new import_obsidian9.Notice(`Conflict resolved automatically: ${this.path}`);
         this.ctx.onConflictsChanged();
         this.resolved = true;
         this.close();
@@ -8188,7 +8190,7 @@ var ResolverModal = class extends import_obsidian9.Modal {
     localPane.createEl("h4", { text: "Local (this device)" });
     localPane.createEl("pre", { cls: "litesync-resolver-pre", text: loaded.localText });
     const remotePane = panes.createDiv({ cls: "litesync-resolver-pane" });
-    remotePane.createEl("h4", { text: `\u4E91\u7AEF\uFF08\u7248\u672C ${loaded.remoteRevision}\uFF09` });
+    remotePane.createEl("h4", { text: `Cloud (version ${loaded.remoteRevision})` });
     remotePane.createEl("pre", { cls: "litesync-resolver-pre", text: loaded.remoteText });
     const nav = createDiv({ cls: "litesync-hunk-nav" });
     const hunksBox = createDiv({ cls: "litesync-hunks" });
@@ -8201,7 +8203,7 @@ var ResolverModal = class extends import_obsidian9.Modal {
     this.progressEl.setAttr("role", "status");
     this.progressTotal = conflicts.length;
     const autoResolved = loaded.merge.stats?.autoResolved ?? 0;
-    if (autoResolved > 0) nav.createSpan({ cls: "litesync-history-meta", text: `\u53E6\u6709 ${autoResolved} \u5904\u5DF2\u81EA\u52A8\u5408\u5E76` });
+    if (autoResolved > 0) nav.createSpan({ cls: "litesync-history-meta", text: `plus ${autoResolved} more auto-merged` });
     this.focusMode = conflicts.length > 1;
     this.modeBtn = null;
     if (conflicts.length > 1) {
@@ -8221,7 +8223,7 @@ var ResolverModal = class extends import_obsidian9.Modal {
     conflicts.forEach((c, idx) => {
       const box = hunksBox.createDiv({ cls: "litesync-hunk" });
       this.hunkEls.push(box);
-      box.createDiv({ cls: "litesync-hunk-label", text: `\u7B2C ${idx + 1} / ${conflicts.length} conflicts` });
+      box.createDiv({ cls: "litesync-hunk-label", text: `${idx + 1} / ${conflicts.length} conflicts` });
       if (c.baseText !== "" || c.localText === "" || c.remoteText === "") {
         box.createDiv({ cls: "litesync-hunk-label", text: "Original content" });
         box.createDiv({ cls: "litesync-hunk-text", text: c.baseText || "(empty)" });
@@ -8236,7 +8238,7 @@ var ResolverModal = class extends import_obsidian9.Modal {
         const sug = box.createDiv({ cls: "litesync-hunk-suggest" });
         sug.createDiv({
           cls: "litesync-hunk-label",
-          text: `LiteSync suggestion (confidence: ${confidenceText}\uFF09\uFF1A${c.reason ?? ""}`
+          text: `LiteSync suggestion (confidence: ${confidenceText}): ${c.reason ?? ""}`
         });
         sug.createDiv({ cls: "litesync-hunk-text", text: c.suggestedText || "(delete this hunk)" });
       }
@@ -8328,7 +8330,7 @@ ${c.remoteText}`,
     this.hunkEls.forEach((el, i) => {
       el.hidden = this.focusMode && i !== this.currentHunk;
     });
-    if (this.positionEl) this.positionEl.setText(n > 1 ? `\u7B2C ${this.currentHunk + 1} / ${n} \u5904` : "");
+    if (this.positionEl) this.positionEl.setText(n > 1 ? `${this.currentHunk + 1} / ${n} hunks` : "");
     if (this.prevBtn) this.prevBtn.disabled = n <= 1 || this.currentHunk === 0;
     if (this.nextBtn) this.nextBtn.disabled = n <= 1 || this.currentHunk === n - 1;
     if (this.modeBtn) {
@@ -8416,7 +8418,7 @@ ${c.remoteText}`,
   refreshProgress() {
     if (this.progressEl && this.progressTotal > 0) {
       const done = Object.keys(this.choices).length;
-      this.progressEl.setText(`\u5DF2\u5904\u7406 ${Math.min(done, this.progressTotal)} / ${this.progressTotal} conflicts`);
+      this.progressEl.setText(`Resolved ${Math.min(done, this.progressTotal)} / ${this.progressTotal} conflicts`);
     }
     this.updateSaveState();
   }
@@ -8427,7 +8429,7 @@ ${c.remoteText}`,
     this.saveBtn.disabled = !ready || this.saving;
     if (this.saveHint) {
       const left = this.loaded ? this.loaded.merge.conflicts.filter((c) => this.choices[c.id] === void 0).length : 0;
-      this.saveHint.setText(ready || this.saving ? "" : `\u8FD8\u6709 ${left} \u5904\u51B2\u7A81\u6CA1\u6709\u9009\u62E9\uFF1B\u4E5F\u53EF\u4EE5\u76F4\u63A5\u7F16\u8F91\u4E0A\u9762\u7684\u5408\u5E76\u7ED3\u679C\u3002`);
+      this.saveHint.setText(ready || this.saving ? "" : `There are still ${left} conflicts without a choice; you can also edit the merged result above directly.`);
     }
   }
   /** 根据当前选择重建合并预览（用户手动编辑后不再自动覆盖）。 */
@@ -8462,7 +8464,7 @@ ${c.remoteText}`,
         this.loaded.localHash,
         this.loaded.remoteGeneration
       );
-      new import_obsidian9.Notice(`\u5DF2\u4FDD\u5B58\u5408\u5E76\uFF1A${this.path}\uFF08\u7248\u672C ${rev}\uFF09`);
+      new import_obsidian9.Notice(`Merge saved: ${this.path} (version ${rev})`);
       this.ctx.onConflictsChanged();
       this.previousManualText = null;
       this.resolved = true;
@@ -8736,7 +8738,7 @@ var HistoryModal = class extends import_obsidian11.Modal {
       const row = list.createDiv({ cls: "litesync-history-row", attr: { role: "listitem" } });
       const info = row.createDiv({ cls: "litesync-history-info" });
       const title = info.createDiv();
-      title.createSpan({ cls: "litesync-rev", text: `\u7248\u672C ${v.revision}` });
+      title.createSpan({ cls: "litesync-rev", text: `Revision ${v.revision}` });
       title.createSpan({
         cls: `litesync-badge litesync-badge-${v.action}`,
         text: ACTION_LABEL[v.action] ?? v.action
@@ -8746,19 +8748,19 @@ var HistoryModal = class extends import_obsidian11.Modal {
       }
       info.createDiv({
         cls: "litesync-history-meta",
-        text: `${formatTime(v.createdAt)}` + (v.deviceId ? ` \xB7 \u8BBE\u5907 ${v.deviceId.slice(0, 12)}` : "") + (v.action !== "delete" ? ` \xB7 ${formatSize(v.size)}` : "")
+        text: `${formatTime(v.createdAt)}` + (v.deviceId ? ` · Device ${v.deviceId.slice(0, 12)}` : "") + (v.action !== "delete" ? ` \xB7 ${formatSize(v.size)}` : "")
       });
       if (v.action !== "delete") {
         const btns = row.createDiv({ cls: "litesync-history-actions" });
-        btns.createEl("button", { text: "Compare", attr: { "aria-label": `\u5BF9\u6BD4\u7248\u672C ${v.revision} \u4E0E\u5F53\u524D\u5185\u5BB9` } }).onclick = () => void this.compare(v);
+        btns.createEl("button", { text: "Compare", attr: { "aria-label": `Compare revision ${v.revision} with current content` } }).onclick = () => void this.compare(v);
         btns.createEl("button", {
           text: "Restore",
           attr: {
-            "aria-label": `\u6062\u590D\u5230\u7248\u672C ${v.revision}`,
+            "aria-label": `Restore to revision ${v.revision}`,
             title: "Save this version's content as a new version; the current content stays in the history"
           }
         }).onclick = () => void this.restore(v);
-        btns.createEl("button", { text: "Save a copy", attr: { "aria-label": `\u628A\u7248\u672C ${v.revision} \u53E6\u5B58\u4E3A\u4E00\u4E2A\u65B0\u6587\u4EF6` } }).onclick = () => void this.saveCopy(v);
+        btns.createEl("button", { text: "Save a copy", attr: { "aria-label": `Save revision ${v.revision} as a new file` } }).onclick = () => void this.saveCopy(v);
       }
     }
   }
@@ -8813,7 +8815,7 @@ var HistoryModal = class extends import_obsidian11.Modal {
       const curHash = cur ? await sha256Hex(await adapter.readBinary(this.path)) : null;
       if (!await writeIfLocalUnchanged(this.ctx, this.path, dl.plain, curHash, dl.mtime)) {
         const copy = await this.writeSideCopy(dl.plain, v.revision);
-        new import_obsidian11.Notice(`\u672C\u5730\u6587\u4EF6\u5728\u6062\u590D\u671F\u95F4\u88AB\u4FEE\u6539\uFF0C\u5DF2\u628A\u7248\u672C ${v.revision} saved as ${copy}`);
+        new import_obsidian11.Notice(`The local file was modified during the restore, so revision ${v.revision} saved as ${copy}`);
         this.close();
         return;
       }
@@ -8830,7 +8832,7 @@ var HistoryModal = class extends import_obsidian11.Modal {
         serverPseudonym: out.serverPseudonym
       });
       await this.ctx.store.save();
-      new import_obsidian11.Notice(`\u5DF2\u6062\u590D\u5230\u7248\u672C ${v.revision}\uFF08\u4FDD\u5B58\u4E3A\u65B0\u7248\u672C ${out.revision}\uFF09`);
+      new import_obsidian11.Notice(`Restored to revision ${v.revision} (saved as new revision ${out.revision})`);
       this.close();
     } catch (e) {
       if (e instanceof ConflictError) {
@@ -8881,7 +8883,7 @@ var DiffModal = class extends import_obsidian11.Modal {
     this.newText = newText;
   }
   onOpen() {
-    this.titleEl.setText(`\u7248\u672C ${this.revision} \u4E0E\u5F53\u524D\u5185\u5BB9\u5BF9\u6BD4 \u2014 ${this.path}`);
+    this.titleEl.setText(`Revision ${this.revision} vs current content — ${this.path}`);
     this.contentEl.addClass("litesync-diff");
     let lines;
     try {
@@ -8892,7 +8894,7 @@ var DiffModal = class extends import_obsidian11.Modal {
     }
     this.contentEl.createDiv({
       cls: "litesync-history-meta",
-      text: `\u300C- \u300D\u5F00\u5934\u7684\u884C\u53EA\u5728\u7248\u672C ${this.revision} \u91CC\uFF0C\u300C+ \u300D\u5F00\u5934\u7684\u884C\u53EA\u5728\u5F53\u524D\u5185\u5BB9\u91CC\u3002`
+      text: `Lines starting with "- " exist only in revision ${this.revision}; lines starting with "+ " are only in the current content.`
     });
     const box = this.contentEl.createEl("pre", { cls: "litesync-diff-box" });
     let same = 0;
@@ -8938,11 +8940,11 @@ var DeviceListModal = class extends import_obsidian12.Modal {
           });
           item.createDiv({
             cls: "litesync-history-meta",
-            text: `\u8FDE\u63A5\u4E8E ${new Date(d.createdAt * 1e3).toLocaleDateString()}` + (d.lastSeenAt > 0 ? ` \xB7 \u6700\u8FD1\u6D3B\u52A8 ${new Date(d.lastSeenAt * 1e3).toLocaleString()}` : "")
+            text: `Connected on ${new Date(d.createdAt * 1e3).toLocaleDateString()}` + (d.lastSeenAt > 0 ? ` · Last active ${new Date(d.lastSeenAt * 1e3).toLocaleString()}` : "")
           });
           const tech = item.createEl("details", { cls: "litesync-device-tech" });
           tech.createEl("summary", { text: "Technical Details" });
-          tech.createDiv({ cls: "litesync-history-meta", text: `\u8BBE\u5907 ID ${d.id} · Scope ${d.scopes}` });
+          tech.createDiv({ cls: "litesync-history-meta", text: `Device ID ${d.id} · Scope ${d.scopes}` });
         }
       }
       this.renderManage(contentEl);
@@ -9082,11 +9084,11 @@ function validateConfig(config, link) {
   const actual = originOf(link.serverUrl);
   if (declared === null) return { ok: false, reason: "The server address in the config package is invalid or is not https://" };
   if (actual === null || declared !== actual) {
-    return { ok: false, reason: `\u94FE\u63A5\u6240\u5728\u670D\u52A1\u5668\uFF08${link.serverUrl}\uFF09\u4E0E\u914D\u7F6E\u5305\u58F0\u660E\u7684\u670D\u52A1\u5668\uFF08${config.serverUrl}\uFF09\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u62D2\u7EDD\u5BFC\u5165` };
+    return { ok: false, reason: `The link's server (${link.serverUrl}) and the server declared by the config package (${config.serverUrl}) do not match — import refused` };
   }
   const unknown = unknownCapabilities(config);
   if (unknown.length > 0) {
-    return { ok: false, reason: `\u8FD9\u4E2A\u8FDE\u63A5\u94FE\u63A5\u9700\u8981\u66F4\u65B0\u7248\u672C\u7684 LiteSync \u63D2\u4EF6\uFF08\u672A\u77E5\u80FD\u529B\uFF1A${unknown.join("\u3001")}\uFF09\u3002\u8BF7\u5148\u5347\u7EA7\u63D2\u4EF6\u3002` };
+    return { ok: false, reason: `This connection link needs a newer version of the LiteSync plugin (unknown capabilities: ${unknown.join(", ")}). Please upgrade the plugin first.` };
   }
   if (config.v === 2 && !config.enrollmentSecret) return { ok: false, reason: "The config package is missing the one-time registration credential" };
   if (config.v === 1 && !config.apiToken) return { ok: false, reason: "The config package is missing its credential field" };
@@ -9104,7 +9106,7 @@ function describeTrust(config) {
     if (!t.checkpointHash) {
       return "Inherits the issuing device's signed device list (there were no signed checkpoints at issue time): checkpoints published later are checked one by one, but this cannot prove that the server has not rolled back to a state from before the issue";
     }
-    return `\u7EE7\u627F\u53D1\u884C\u8BBE\u5907\u5DF2\u9A8C\u8BC1\u7684\u68C0\u67E5\u70B9\uFF08\u4F4D\u7F6E ${t.headSequence}\uFF09\uFF1A\u63A5\u5165\u4E4B\u524D\u4F1A\u6838\u5BF9\u670D\u52A1\u5668\u7ED9\u51FA\u7684\u4ED3\u5E93\u72B6\u6001\u4E0D\u65E9\u4E8E\u5B83\u3001\u68C0\u67E5\u70B9\u94FE\u80FD\u63A5\u4E0A\uFF1B\u6838\u5BF9\u4E0D\u901A\u8FC7\u4F1A\u505C\u6B62\u63A5\u5165\u5E76\u63D0\u793A\u91CD\u65B0\u914D\u5BF9`;
+    return `Inherits the checkpoint verified by the issuing device (position ${t.headSequence}): before joining, the vault state the server gives is checked to be no older than it and the checkpoint chain to link up; if the check fails, joining stops and you are prompted to pair again`;
   }
   if (t?.mode === "new_vault_genesis") return "New vault: this device starts building trust from this vault's first state";
   return "First trust: this device inherits no verified checkpoint and will trust the vault state the server currently provides";
@@ -9360,7 +9362,7 @@ function minutesLeft(expiresAt, now) {
   const ms = (expiresAt < 1e12 ? expiresAt * 1e3 : expiresAt) - now;
   if (ms <= 0) return "Expired";
   const m = Math.ceil(ms / 6e4);
-  return `\u7EA6 ${m} \u5206\u949F\u5185\u6709\u6548`;
+  return `Valid for about ${m} minutes`;
 }
 var ImportConfirmModal = class extends import_obsidian14.Modal {
   constructor(plugin, link, config, expiresAt) {
@@ -9383,7 +9385,7 @@ var ImportConfirmModal = class extends import_obsidian14.Modal {
     };
     row("Server", this.link.serverUrl);
     row("Account", this.config.accountLabel || "(not provided)");
-    row("vault", vault ? `\u300C${vault.displayName || "Unnamed Vault"}\u300D\uFF08${vault.vaultId}\uFF09` : "(not provided)");
+    row("vault", vault ? `"${vault.displayName || "Unnamed Vault"}" (${vault.vaultId})` : "(not provided)");
     row("Trust Mode", describeTrust(this.config));
     row("Expires", minutesLeft(this.expiresAt, Date.now()));
     contentEl.createEl("p", {
@@ -9423,7 +9425,7 @@ var ImportConfirmModal = class extends import_obsidian14.Modal {
       }
       if (outcome.kind === "retry") {
         errEl.setText(
-          `\u7F51\u7EDC\u4E2D\u65AD\uFF08${outcome.message}\uFF09\u3002\u53EF\u4EE5\u91CD\u8BD5\uFF1A\u4F1A\u4F7F\u7528\u540C\u4E00\u4E2A\u5151\u6362\u7F16\u53F7\uFF0C\u670D\u52A1\u5668\u82E5\u5DF2\u7B7E\u53D1\u51ED\u636E\u4F1A\u539F\u6837\u8FD4\u56DE\uFF0C\u4E0D\u4F1A\u91CD\u590D\u521B\u5EFA\u8BBE\u5907\u3002`
+          `Network interrupted (${outcome.message}). You can retry: the same redemption code is used, and if the server has already issued a credential it returns it as is — the device is not created twice.`
         );
         btn.setText("Retry");
         return;
@@ -9461,7 +9463,7 @@ var ResumeRedeemModal = class extends import_obsidian14.Modal {
     const { contentEl } = this;
     const vault = this.pending.config.selectedVault;
     contentEl.createEl("p", {
-      text: `\u4E0A\u6B21\u8FDE\u63A5${vault ? `\u300C${vault.displayName || vault.vaultId}\u300D` : "vault"}\u65F6\u6CA1\u6709\u6536\u5230\u670D\u52A1\u5668\u7684\u54CD\u5E94\u3002\u670D\u52A1\u5668\u53EF\u80FD\u5DF2\u7ECF\u4E3A\u672C\u8BBE\u5907\u7B7E\u53D1\u4E86\u51ED\u636E\uFF1A\u7528\u540C\u4E00\u4E2A\u5151\u6362\u7F16\u53F7\u7EE7\u7EED\u5373\u53EF\u53D6\u56DE\uFF0C\u4E0D\u4F1A\u91CD\u590D\u521B\u5EFA\u8BBE\u5907\u3002`
+      text: `The last connection to ${vault ? `"${vault.displayName || vault.vaultId}"` : "vault"} did not receive a response from the server. The server may already have issued a credential for this device: continue with the same redemption code to retrieve it — the device is not created twice.`
     });
     const errEl = contentEl.createDiv({ cls: "litesync-history-meta" });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
@@ -9490,7 +9492,7 @@ var ResumeRedeemModal = class extends import_obsidian14.Modal {
             await finishRedeem(this.plugin, outcome);
             return;
           }
-          errEl.setText(outcome.kind === "retry" ? `\u4ECD\u7136\u65E0\u6CD5\u8FDE\u63A5\u670D\u52A1\u5668\uFF08${outcome.message}\uFF09\uFF0C\u7A0D\u540E\u518D\u8BD5\u3002` : outcome.message);
+          errEl.setText(outcome.kind === "retry" ? `Still cannot connect to the server (${outcome.message}), try again later.` : outcome.message);
           if (outcome.kind === "failed") btn.remove();
         } finally {
           this.busy = false;
@@ -9564,7 +9566,7 @@ function confirmV1(app, server) {
       app,
       "Legacy Pairing Package (Restricted Compatibility Import)",
       [
-        `\u8FD9\u662F\u65E7\u7248\u672C\u63D2\u4EF6\u751F\u6210\u7684\u914D\u5BF9\u5305\uFF0C\u91CC\u9762\u542B\u6709\u6765\u81EA ${server} \u7684\u957F\u671F\u8D26\u6237 Token\u3002`,
+        `This is a pairing package generated by an older version of the plugin, and it contains a long-lived account Token from ${server}.`,
         "New versions no longer generate these packages: a long-lived Token stays valid forever once it leaks with a link. Only continue if you are sure the link came from your own device and was not forwarded; after the import the first sync swaps it for this device's own credential. Prefer generating a new connection link from the web app or a newer plugin."
       ],
       "I Understand the Risk, Import",
@@ -11336,7 +11338,7 @@ var AddDeviceModal = class extends import_obsidian16.Modal {
     } catch (e) {
       contentEl.empty();
       contentEl.createEl("p", {
-        text: `\u751F\u6210\u8FDE\u63A5\u94FE\u63A5\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`
+        text: `Failed to generate the connection link: ${e instanceof Error ? e.message : String(e)}`
       });
     }
   }
@@ -11398,7 +11400,7 @@ var AddDeviceModal = class extends import_obsidian16.Modal {
         table.createDiv({ text: k });
         table.createDiv({ text: v });
       };
-      row("vault", `\u300C${v2config.selectedVault.displayName || "Unnamed Vault"}\u300D`);
+      row("vault", `"${v2config.selectedVault.displayName || "Unnamed Vault"}"`);
       if (v2config.accountLabel) row("Account", v2config.accountLabel);
       row("Trust Mode", describeTrust(v2config));
     }
@@ -11422,7 +11424,7 @@ var AddDeviceModal = class extends import_obsidian16.Modal {
       }
       const left = Math.max(0, Math.round((expiresMs - Date.now()) / 1e3));
       ttlEl.setText(
-        left > 0 ? `\u94FE\u63A5 ${Math.floor(left / 60)} \u5206 ${left % 60} \u79D2\u540E\u8FC7\u671F\uFF0C\u53EA\u80FD\u4F7F\u7528\u4E00\u6B21\uFF1B\u5173\u95ED\u672C\u7A97\u53E3\u5373\u4F5C\u5E9F\u3002` : "The link has expired: close the window and generate a new one."
+        left > 0 ? `The link expires in ${Math.floor(left / 60)} min ${left % 60} seconds; it can only be used once; closing this window voids it.` : "The link has expired: close the window and generate a new one."
       );
     };
     tick();
@@ -11471,9 +11473,9 @@ var import_obsidian17 = require("obsidian");
 
 // src/status-summary.ts
 function statusBarLabel(s) {
-  const tip = (fallback) => `LiteSync\uFF1A${s.detail ?? fallback}`;
+  const tip = (fallback) => `LiteSync: ${s.detail ?? fallback}`;
   if (s.conflicts > 0 && s.status !== "syncing" && s.status !== "locked") {
-    return { text: `! ${s.conflicts} \u4E2A\u51B2\u7A81`, tip: `LiteSync\uFF1A${s.conflicts} \u4E2A\u51B2\u7A81\u5F85\u5904\u7406\uFF0C\u70B9\u51FB\u67E5\u770B` };
+    return { text: `! ${s.conflicts} conflicts`, tip: `LiteSync: ${s.conflicts} conflicts pending, click to view` };
   }
   switch (s.status) {
     case "syncing":
@@ -11496,9 +11498,9 @@ function relativeTime(at, now) {
   const s = Math.max(0, Math.round((now - at) / 1e3));
   if (s < 60) return "Just Now";
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m} \u5206\u949F\u524D`;
+  if (m < 60) return `${m} minutes ago`;
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h} \u5C0F\u65F6\u524D`;
+  if (h < 24) return `${h} hours ago`;
   return new Date(at).toLocaleString();
 }
 function primaryAction(s) {
@@ -11512,7 +11514,7 @@ function summarizeStatus(s) {
   const lines = [];
   lines.push({
     label: "vault",
-    value: !s.configured ? "Not Connected" : !s.bootstrapReady ? "The server is configured — waiting for you to finish joining" : s.vaultName === null ? "Connected" : `\u5DF2\u8FDE\u63A5\u300C${s.vaultName || "Default Vault"}\u300D`,
+    value: !s.configured ? "Not Connected" : !s.bootstrapReady ? "The server is configured — waiting for you to finish joining" : s.vaultName === null ? "Connected" : `Connected "${s.vaultName || "Default Vault"}"`,
     tone: !s.configured ? "muted" : s.bootstrapReady ? "ok" : "warn"
   });
   lines.push({
@@ -11527,10 +11529,10 @@ function summarizeStatus(s) {
     tone: e2eeUnknown ? "muted" : s.e2ee === "unlocked" ? "ok" : "warn"
   });
   lines.push({ label: "Key Storage", value: s.keyPolicyText, tone: s.migrationPending ? "warn" : "muted" });
-  const lastOk = s.lastSyncAt > 0 ? `\uFF08\u4E0A\u6B21\u6210\u529F\uFF1A${relativeTime(s.lastSyncAt, s.now)}\uFF09` : "";
+  const lastOk = s.lastSyncAt > 0 ? ` (last successful sync: ${relativeTime(s.lastSyncAt, s.now)})` : "";
   lines.push({
     label: "Last Sync",
-    value: s.retryNotice ? s.retryNotice + lastOk : s.syncIssue ? `\u672A\u5B8C\u6210\uFF1A${s.syncIssue}${lastOk}` : s.lastSyncAt > 0 ? relativeTime(s.lastSyncAt, s.now) : "Not Synced Yet This Session",
+    value: s.retryNotice ? s.retryNotice + lastOk : s.syncIssue ? `Incomplete: ${s.syncIssue}${lastOk}` : s.lastSyncAt > 0 ? relativeTime(s.lastSyncAt, s.now) : "Not Synced Yet This Session",
     tone: s.retryNotice || s.syncIssue ? "warn" : "muted"
   });
   if (s.autoSync === false) {
@@ -11545,7 +11547,7 @@ function summarizeStatus(s) {
   }
   lines.push({
     label: "Conflicts",
-    value: s.conflicts > 0 ? `${s.conflicts} \u4E2A\u5F85\u5904\u7406` : "None",
+    value: s.conflicts > 0 ? `${s.conflicts} pending` : "None",
     tone: s.conflicts > 0 ? "warn" : "muted"
   });
   const secondary = [];
@@ -11590,7 +11592,7 @@ var DESKTOP_INTERVAL_OPTIONS = {
 function syncSummary(autoSync, intervalSeconds) {
   if (!autoSync) return "Manual Sync Only";
   if (intervalSeconds <= 0) return "Automatic · No Scheduled Cloud Checks";
-  return `\u81EA\u52A8 \xB7 ${DESKTOP_INTERVAL_OPTIONS[String(intervalSeconds)] ?? `\u6BCF ${intervalSeconds} \u79D2`}`;
+  return `Automatic · ${DESKTOP_INTERVAL_OPTIONS[String(intervalSeconds)] ?? `Every ${intervalSeconds} Seconds`}`;
 }
 var DEFAULT_SETTINGS = {
   serverUrl: "",
@@ -11736,7 +11738,7 @@ var SyncSettingTab = class extends import_obsidian17.PluginSettingTab {
       createFragment((frag) => {
         for (const line of summary.lines) {
           const row = frag.createDiv({ cls: `litesync-status-line is-${line.tone}` });
-          row.createSpan({ cls: "litesync-status-label", text: `${line.label}\uFF1A` });
+          row.createSpan({ cls: "litesync-status-label", text: `${line.label}: ` });
           row.createSpan({ text: line.value });
         }
       })
@@ -11843,7 +11845,7 @@ var SyncSettingTab = class extends import_obsidian17.PluginSettingTab {
                     plugin.rememberVaultName(cur.name);
                     const extra = vaults.length > 1 ? `; ${vaults.length} vaults` : "";
                     setting.setDesc(
-                      `Syncing to "${cur.name || "Default Vault"}" (${cur.fileCount} files${extra}\uFF09\u3002\u4E00\u4E2A Obsidian \u5E93\u540C\u4E00\u65F6\u95F4\u53EA\u7ED1\u5B9A\u4E00\u4E2A\u8FDC\u7AEF\u4ED3\u5E93\uFF1B\u5207\u6362\u6216\u65B0\u5EFA\u4ED3\u5E93\u8BF7\u91CD\u65B0\u8FD0\u884C\u63A5\u5165\u5411\u5BFC\u3002`
+                      `Syncing to "${cur.name || "Default Vault"}" (${cur.fileCount} files${extra}). One Obsidian vault is bound to a single remote vault at a time; to switch or create a vault, re-run the setup wizard.`
                     );
                   } catch {
                     setting.setDesc("Cannot query (offline, or the server is older than v0.19)");
@@ -12356,7 +12358,7 @@ var RenameVaultModal = class extends import_obsidian17.Modal {
       const attemptRename = async (name) => {
         try {
           await this.plugin.renameRemoteVault(id, name);
-          new import_obsidian17.Notice(`Vault renamed to "${name}\u300D\u2713`);
+          new import_obsidian17.Notice(`Vault renamed to "${name}" ✓`);
           this.close();
           this.plugin.refreshSettingsTab();
         } catch (e) {
@@ -14031,7 +14033,7 @@ function renderProbeReport(rep) {
   const notes = rep.results.filter((r) => r.note);
   if (notes.length > 0) {
     lines.push("", "## Notes", "");
-    for (const r of notes) lines.push(`- **${r.name}**\uFF1A${r.note}`);
+    for (const r of notes) lines.push(`- **${r.name}**: ${r.note}`);
   }
   lines.push(
     "",
@@ -14768,7 +14770,7 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
     if (rj && jobUnfinished(rj) && !rj.bootstrapContext) {
       this.holdReplaceGate();
       new import_obsidian21.Notice(
-        "LiteSync\uFF1A\u6709\u4E00\u4E2A\u672A\u5B8C\u6210\u7684\u300C\u7528\u672C\u5730\u5B8C\u6574\u66FF\u6362\u8FDC\u7AEF\u300D\u4F5C\u4E1A\uFF0C\u666E\u901A\u540C\u6B65\u5DF2\u6682\u505C\u3002\n\u6253\u5F00 \u8BBE\u7F6E \u2192 LiteSync \u2192 \u9AD8\u7EA7 \u2192 \u9AD8\u7EA7\u6062\u590D\uFF0C\u67E5\u770B\u8FDB\u5EA6\u540E\u7EE7\u7EED\u3001\u653E\u5F03\u6216\u56DE\u6EDA\u3002",
+        "LiteSync: there is an unfinished \"Replace Remote with Local\" job and normal sync is paused.\nOpen Settings → LiteSync → Advanced → Advanced Recovery to see the progress, then continue, abandon or roll it back.",
         15e3
       );
     }
@@ -14798,7 +14800,7 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
       tm.noticeShown = true;
       await this.saveSettings();
       new import_obsidian21.Notice(
-        "LiteSync\uFF1A\u672C\u8BBE\u5907\u4ECD\u5728\u4F7F\u7528\u65E7\u7684\u300C\u4FE1\u4EFB\u6B64\u8BBE\u5907\u300D\u6A21\u5F0F\uFF08\u5F85\u8FC1\u79FB\uFF09\u3002\n\u6253\u5F00 \u8BBE\u7F6E \u2192 LiteSync \u2192 \u52A0\u5BC6\u4E0E\u8BBE\u5907\uFF0C\u9A8C\u8BC1\u4ED3\u5E93\u5BC6\u7801\u540E\u5373\u53EF\u5207\u6362\u5230\u4E25\u683C\u4F1A\u8BDD\u89E3\u9501\u3002",
+        "LiteSync: this device still uses the legacy \"Trust This Device\" mode (migration pending).\nOpen Settings → LiteSync → Encryption & Devices and verify the vault password to switch to strict session unlock.",
         15e3
       );
     }
@@ -15105,14 +15107,17 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
     try {
       const r = await encryptMetadata(this.ctx, {
         onProgress: (p) => {
-          progress.setMessage(`Encrypting metadata ${p.done}/${p.total}\uFF1A${p.current}`);
+          progress.setMessage(`Encrypting metadata ${p.done}/${p.total}: ${p.current}`);
         },
         fullSync: () => this.manager.fullSync("pre-meta-migration"),
         allowIrreversibleComplete: this.settings.allowIrreversibleMetaErase
       });
       progress.hide();
       new import_obsidian21.Notice(
-        r.erased ? `Metadata encryption complete: ${r.migrated} file paths have been pseudonymised and the plaintext paths on the server erased.\nOther devices will reconcile automatically on the next sync (needs 0.12+ and E2EE unlocked)` : `Pseudonymised ${r.migrated} file paths (vault state: ${r.metaState}).\nv0.12.1 does not perform the irreversible plaintext erasure: the server still keeps the old plaintext path records (tombstones/history); wait for the v0.13.0 privacy tombstone ledger for the real erasure.\nYou can always "Abort Path Encryption Migration" in settings to return to plain.`,
+        r.erased ? `Metadata encryption complete: ${r.migrated} files' paths have been pseudonymised and the plaintext paths on the server erased.
+Other devices will reconcile automatically on the next sync (requires 0.12+ and unlocked E2EE)` : `Pseudonymised ${r.migrated} file paths (vault state: ${r.metaState}).
+v0.12.1 does not perform the irreversible plaintext erasure: the server still keeps the old plaintext path records (tombstone/history); the real erasure waits for v0.13.0's privacy tombstone ledger.
+You can go back to plain at any time via "Abandon path encryption migration" in the settings.`,
         15e3
       );
     } catch (e) {
@@ -15131,11 +15136,11 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
     try {
       await this.manager?.fullSync("pre-envelope-upgrade");
       const r = await upgradeEnvelopes(this.ctx, (p) => {
-        progress.setMessage(`Upgrading encryption envelopes ${p.done}/${p.total}\uFF1A${p.current}`);
+        progress.setMessage(`Upgrading encryption envelopes ${p.done}/${p.total}: ${p.current}`);
       });
       progress.hide();
       new import_obsidian21.Notice(
-        r.upgraded > 0 ? `Encryption envelope upgrade complete: ${r.upgraded} files upgraded to LSE3${r.skipped ? `\uFF0C${r.skipped} skipped (re-runnable to resume)` : ""}` : "All files are already LSE3 envelopes — no upgrade needed"
+        r.upgraded > 0 ? `Encryption envelope upgrade complete: ${r.upgraded} files upgraded to LSE3${r.skipped ? `, ${r.skipped} skipped (re-runnable to resume)` : ""}` : "All files are already LSE3 envelopes — no upgrade needed"
       );
     } catch (e) {
       progress.hide();
@@ -15201,7 +15206,7 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
       const unsafe = rep.results.filter((r) => r.verdict === "unsafe").length;
       const limited = rep.results.filter((r) => r.verdict === "limited").length;
       new import_obsidian21.Notice(
-        unsafe > 0 ? `Probe complete: found ${unsafe} unsafe, please send "${path}" and report it to the developer` : limited > 0 ? `Probe complete: no unsafe items, ${limited} restricted, written to "${path}\u300D` : `Probe complete: no problems found, written to "${path}\u300D`
+        unsafe > 0 ? `Probe complete: found ${unsafe} unsafe, please send "${path}" and report it to the developer` : limited > 0 ? `Probe complete: no unsafe items, ${limited} restricted, written to "${path}"` : `Probe complete: no problems found, written to "${path}"`
       );
     } catch (e) {
       new import_obsidian21.Notice(`Platform probe failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -15254,7 +15259,7 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
     }
     const detail = c.pulled > 0 || c.pushed > 0 ? `downloaded ${c.pulled}, uploaded ${c.pushed}` : "Already up to date";
     new import_obsidian21.Notice(
-      c.conflicts > 0 ? `Sync complete: ${detail}\uFF0C${c.conflicts} conflicts pending (Command palette → Resolve Sync Conflicts)` : `Sync complete ✓ ${detail}`
+      c.conflicts > 0 ? `Sync complete: ${detail}, ${c.conflicts} conflicts pending (Command palette → Resolve Sync Conflicts)` : `Sync complete ✓ ${detail}`
     );
   }
   /** 返回给设置页展示的消息；null 表示已改为弹出「首次配置三选项」对话框。 */
@@ -15284,7 +15289,7 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
         void this.manager.sync("manual");
         return `Connected: server version ${info.version}, resuming sync…`;
       }
-      return `Connected: server version ${info.version}\uFF0ClatestSequence=${info.latestSequence}`;
+      return `Connected: server version ${info.version}, latestSequence=${info.latestSequence}`;
     } catch (e) {
       return `Connection failed: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -15426,7 +15431,7 @@ var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
   registerVaultEvents() {
     const enqueue = (p) => {
       void p.catch((e) => {
-        new import_obsidian21.Notice(`LiteSync: could not record the pending sync change (${e instanceof Error ? e.message : String(e)}\uFF09`, 8e3);
+        new import_obsidian21.Notice(`LiteSync: could not record the pending sync change (${e instanceof Error ? e.message : String(e)})`, 8e3);
       });
     };
     const track = (file, action) => {

@@ -38,7 +38,14 @@ const acorn = require(
 );
 
 const BS = String.fromCharCode(92);
-const CJK = /[一-鿿]/;
+// Every character a Chinese UI string can contain: CJK Radicals, Kangxi,
+// CJK Symbols and Punctuation, Hiragana/Katakana, CJK Unified Ideographs,
+// Compatibility Ideographs, CJK Compatibility Forms, and the
+// Halfwidth/Fullwidth block (which carries ：，！？（）「」).
+// The old range was U+4E00-U+9FFF, which missed the punctuation -- so a
+// label like "vault：" was invisible to the translator and kept its
+// full-width colon in an English UI.
+const CJK = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/;
 
 // ---------------------------------------------------------------------------
 // Escape decoding -- must match how the translation table was built.
