@@ -71,7 +71,8 @@
 //   a complete, self-contained function declaration -- it must not depend on
 //   anything from the surrounding bundle scope.
 async function trashLocal(app, path) {
-  /* litesync-en: every trash attempt is verified against the filesystem. */
+  /* litesync-en:trash-fix/v2 -- every trash attempt is verified against the
+     filesystem. Obsidian's index lags behind a move, so the disk decides. */
   const adapter = app.vault.adapter;
   const fs = require("fs");
   const gone = async () => {

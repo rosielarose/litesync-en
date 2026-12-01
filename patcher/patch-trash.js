@@ -24,7 +24,9 @@ const acorn = require(
   process.env.ACORN_PATH || path.join(__dirname, "vendor/acorn")
 );
 
-const MARKER = "litesync-en: every trash attempt is verified";
+// Bump this when the implementation changes, so an older patched bundle is
+// re-patched instead of being mistaken for an up-to-date one.
+const MARKER = "litesync-en:trash-fix/v2";
 
 function parse(src, label) {
   try {
