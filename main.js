@@ -23,7 +23,7 @@ __export(main_exports, {
   default: () => PrivateSyncPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian18 = require("obsidian");
+var import_obsidian21 = require("obsidian");
 
 // src/api/client.ts
 var import_obsidian = require("obsidian");
@@ -323,6 +323,27 @@ async function createVaultKeyDoc(password) {
       createdAt: Date.now()
     },
     vmk
+  };
+}
+async function wrapVmkIntoKeyDoc(password, vmkRaw, base) {
+  if (vmkRaw.length !== 32) throw new Error("VMK must be 32 bytes");
+  const salt = randomBytes(16);
+  const iv = randomBytes(IV_LEN);
+  const kek = await deriveKek(password, salt, KDF_ITERATIONS);
+  const wrapped = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: VMK_AAD },
+      kek,
+      vmkRaw
+    )
+  );
+  return {
+    ...base,
+    kdf: "pbkdf2-sha256",
+    iterations: KDF_ITERATIONS,
+    salt: b64encode(salt),
+    iv: b64encode(iv),
+    wrappedKey: b64encode(wrapped)
   };
 }
 async function unlockVaultKey(doc, password) {
@@ -714,8 +735,11 @@ async function verifyCheckpoint(publicKeySpkiB64, cp) {
 }
 
 // src/api/client.ts
+function hasCapability(info, cap) {
+  return Array.isArray(info.capabilities) && info.capabilities.includes(cap);
+}
 var PLUGIN_PROTOCOL_VERSION = 6;
-var PLUGIN_VERSION = "0.19.0";
+var PLUGIN_VERSION = "0.20.0";
 function detectClientPlatform() {
   const p = import_obsidian.Platform;
   if (p.isIosApp) return "ios";
@@ -726,6 +750,9 @@ function detectClientPlatform() {
   return "unknown";
 }
 var CLIENT_PLATFORM = detectClientPlatform();
+function clientPlatform() {
+  return CLIENT_PLATFORM;
+}
 function protocolError(info) {
   const server = info.protocolVersion ?? 1;
   const minClient = info.minProtocolVersion ?? 1;
@@ -737,6 +764,7 @@ function protocolError(info) {
   }
   return null;
 }
+var IDENTITY_UNAVAILABLE_TEXT = "The account portal cannot confirm your sign-in status right now; it will retry automatically. Local changes are kept";
 var ApiError = class extends Error {
   constructor(status, message, code, retryable, existing) {
     super(message);
@@ -750,6 +778,28 @@ var ApiError = class extends Error {
     return this.code === code;
   }
 };
+function parseRetryAfter(value, now = Date.now()) {
+  if (value === void 0) return void 0;
+  const v = value.trim();
+  if (v === "") return void 0;
+  let seconds;
+  if (/^\d+$/.test(v)) seconds = Number(v);
+  else {
+    const at = Date.parse(v);
+    if (Number.isNaN(at)) return void 0;
+    seconds = Math.ceil((at - now) / 1e3);
+  }
+  return Math.min(Math.max(seconds, 0), 3600);
+}
+async function request(p) {
+  const res = await (0, import_obsidian.requestUrl)(p);
+  if (res.status === 503 && tryJson(res.text)?.code === "IDENTITY_UNAVAILABLE") {
+    const err = new ApiError(503, IDENTITY_UNAVAILABLE_TEXT, "IDENTITY_UNAVAILABLE", true);
+    err.retryAfterSeconds = parseRetryAfter(header(res.headers ?? {}, "retry-after"));
+    throw err;
+  }
+  return res;
+}
 var MigrationValidationError = class extends Error {
   constructor(failures) {
     super(
@@ -814,7 +864,7 @@ var ApiClient = class {
     return operationId ? { "X-Operation-Id": operationId } : {};
   }
   async info() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/info`,
       method: "GET",
       headers: this.headers(),
@@ -824,7 +874,7 @@ var ApiClient = class {
     return res.json;
   }
   async changes(since, limit = 500) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/changes?since=${since}&limit=${limit}`,
       method: "GET",
       headers: this.headers(),
@@ -835,7 +885,7 @@ var ApiClient = class {
   }
   /** 当前所有未删除文件的元数据（changes 被裁剪后的全量对账）。 */
   async snapshot() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/snapshot`,
       method: "GET",
       headers: this.headers(),
@@ -845,7 +895,7 @@ var ApiClient = class {
     return res.json;
   }
   async download(path) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/file?path=${encodeURIComponent(path)}`,
       method: "GET",
       headers: this.headers(),
@@ -868,7 +918,7 @@ var ApiClient = class {
     };
   }
   async upload(path, baseRevision, hash, data, mtime, action = "upsert", fileId, meta, operationId) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/file`,
       method: "PUT",
       headers: this.headers({
@@ -899,7 +949,7 @@ var ApiClient = class {
   }
   /** 获取文件的历史版本列表（revision 降序）。 */
   async history(path) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/history?path=${encodeURIComponent(path)}`,
       method: "GET",
       headers: this.headers(),
@@ -911,7 +961,7 @@ var ApiClient = class {
   }
   /** 下载某历史版本的内容。版本不存在或已被 GC 时抛 NotFoundError。 */
   async version(path, revision) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/version?path=${encodeURIComponent(path)}&revision=${revision}`,
       method: "GET",
       headers: this.headers(),
@@ -937,7 +987,7 @@ var ApiClient = class {
    * Header，等于让「用户分享了哪个文件」出现在服务端日志与数据库里。
    */
   async createShare(expiresAt, payload) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/share`,
       method: "POST",
       headers: this.headers({
@@ -957,7 +1007,7 @@ var ApiClient = class {
    * 绝不用于授信——信任集合由配对流程建立（§9.3）。
    */
   async checkpoints(since) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/checkpoints?since=${since}`,
       method: "GET",
       headers: this.headers(),
@@ -975,7 +1025,7 @@ var ApiClient = class {
   }
   /** 发布本设备签名的 checkpoint。 */
   async publishCheckpoint(cp) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/checkpoint`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -993,7 +1043,7 @@ var ApiClient = class {
   }
   /** 名下仓库列表（v0.19 多仓库；设备凭据也可调——只列自己主人的）。 */
   async listVaults() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/vaults`,
       method: "GET",
       headers: this.headers(),
@@ -1004,7 +1054,7 @@ var ApiClient = class {
   }
   /** 新建仓库（v0.19；用户级 Token 专属，设备凭据会被拒）。 */
   async createVault(name) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/vaults`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1016,7 +1066,7 @@ var ApiClient = class {
   }
   /** 重命名仓库（v0.19.x；用户级 Token 专属，只动展示名——身份/密钥/账本不受影响）。 */
   async renameVault(id, name) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/vaults/${encodeURIComponent(id)}`,
       method: "PATCH",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1032,7 +1082,7 @@ var ApiClient = class {
    * 调用方按 code 分支决定是否提示。
    */
   async registerResetAuth(resetAuth) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/vault/reset-auth`,
       method: "PUT",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1043,7 +1093,7 @@ var ApiClient = class {
   }
   /** 登记本设备的 checkpoint 签名公钥（首次接入时一次）。 */
   async registerSigningKey(publicKeyB64) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/device/signing-key`,
       method: "PUT",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1053,7 +1103,7 @@ var ApiClient = class {
     if (res.status !== 200) throw apiError(res.status, "register signing key failed", res.text);
   }
   async listShares() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/shares`,
       method: "GET",
       headers: this.headers(),
@@ -1063,7 +1113,7 @@ var ApiClient = class {
     return res.json.shares ?? [];
   }
   async revokeShare(id) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/share?id=${encodeURIComponent(id)}`,
       method: "DELETE",
       headers: this.headers(),
@@ -1075,7 +1125,7 @@ var ApiClient = class {
   // ---------- 设备级凭据（v9.2，协议 v3） ----------
   /** 当前凭据身份：root（.env 根 Token）或 device（设备凭据）。 */
   async whoami() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/whoami`,
       method: "GET",
       headers: this.headers(),
@@ -1086,7 +1136,7 @@ var ApiClient = class {
   }
   /** 根 Token 直接创建设备凭据（首台设备自注册；token 明文只返回一次）。 */
   async createDevice(name) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/devices`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1099,7 +1149,7 @@ var ApiClient = class {
   }
   /** 生成一次性注册凭据（配对包 v2 携带；secret 只返回一次）。 */
   async createEnrollment(ttlSeconds = 900) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/enrollments`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1112,7 +1162,7 @@ var ApiClient = class {
   }
   /** 设备列表（不含凭据材料）。 */
   async listDevices() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/devices`,
       method: "GET",
       headers: this.headers(),
@@ -1123,7 +1173,7 @@ var ApiClient = class {
   }
   /** 创建一次性加密配对包（v8「添加新设备」；服务器只存密文）。 */
   async createPairing(ciphertextB64, ttlSeconds = 300) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/pairing`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1133,9 +1183,66 @@ var ApiClient = class {
     if (res.status !== 200) throw new ApiError(res.status, `pairing create failed: HTTP ${res.status}`);
     return res.json;
   }
+  // ---------- 指定仓库配对 v2（0.20 / ADR-014；服务端声明 pairing-v2-redeem 时可用） ----------
+  /**
+   * 为指定仓库申请一次性设备 grant（5 分钟，绑定 user + vault + 默认 scopes）。
+   * 设备凭据只能为自己绑定的仓库申请（路径里的 id 不符 → 404）。
+   */
+  async createPairingGrant(vaultId) {
+    const res = await request({
+      url: `${this.base()}/api/v2/vaults/${encodeURIComponent(vaultId)}/pairing-grants`,
+      method: "POST",
+      headers: this.headers({ "Content-Type": "application/json" }),
+      body: "{}",
+      throw: false
+    });
+    if (res.status !== 200 && res.status !== 201) throw apiError(res.status, "pairing grant failed", res.text);
+    const body = tryJson(res.text) ?? {};
+    if (typeof body.enrollmentSecret !== "string" || typeof body.grantId !== "string") {
+      throw new ApiError(res.status, "pairing grant failed: malformed response");
+    }
+    return {
+      grantId: body.grantId,
+      enrollmentSecret: body.enrollmentSecret,
+      expiresAt: num(body.expiresAt),
+      vault: {
+        vaultId: String(body.vault?.vaultId ?? vaultId),
+        vaultIdentity: typeof body.vault?.vaultIdentity === "string" ? body.vault.vaultIdentity : void 0,
+        displayName: typeof body.vault?.displayName === "string" ? body.vault.displayName : ""
+      },
+      accountLabel: typeof body.accountLabel === "string" ? body.accountLabel : ""
+    };
+  }
+  /** 上传本机加密后的配对包，绑定到 grant（TTL 与 grant 相同）。 */
+  async createPairingV2(grantId, ciphertextB64) {
+    const res = await request({
+      url: `${this.base()}/api/v2/pairings`,
+      method: "POST",
+      headers: this.headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ grantId, ciphertext: ciphertextB64 }),
+      throw: false
+    });
+    if (res.status !== 200 && res.status !== 201) throw apiError(res.status, "pairing create failed", res.text);
+    const body = tryJson(res.text) ?? {};
+    const pairId = typeof body.pairId === "string" ? body.pairId : typeof body.id === "string" ? body.id : null;
+    if (pairId === null) throw new ApiError(res.status, "pairing create failed: malformed response");
+    return { pairId, expiresAt: num(body.expiresAt) };
+  }
+  /** 发行者撤销：同时撤销密文与尚未兑换的 grant（不存在视为成功）。 */
+  async deletePairingV2(pairId) {
+    const res = await request({
+      url: `${this.base()}/api/v2/pairings/${encodeURIComponent(pairId)}`,
+      method: "DELETE",
+      headers: this.headers(),
+      throw: false
+    });
+    if (res.status !== 200 && res.status !== 204 && res.status !== 404) {
+      throw apiError(res.status, "pairing revoke failed", res.text);
+    }
+  }
   /** 撤销配对包（配对窗口关闭时调用；已消费/不存在也视为成功）。 */
   async deletePairing(id) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/pairing/${encodeURIComponent(id)}`,
       method: "DELETE",
       headers: this.headers(),
@@ -1149,7 +1256,7 @@ var ApiClient = class {
   }
   /** 获取 vault key 文档及其 CAS 指纹（replace 时必须原样传回，0.9.0+）。 */
   async getVaultKeyWithFingerprint() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/vault-key`,
       method: "GET",
       headers: this.headers(),
@@ -1168,7 +1275,7 @@ var ApiClient = class {
    * 防止并发迁移把别的设备刚写入的 key 文档无条件覆盖掉。
    */
   async putVaultKey(doc, replace, expectedFingerprint = "") {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/vault-key${replace ? "?replace=true" : ""}`,
       method: "PUT",
       headers: this.headers({
@@ -1183,7 +1290,7 @@ var ApiClient = class {
   }
   /** E2EE 状态机（0.9.0+）：begin 冻结明文写 / complete 全量验证后启用 / abort 回退。 */
   async e2eeTransition(action) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/e2ee/${action}`,
       method: "POST",
       headers: this.headers(),
@@ -1195,7 +1302,7 @@ var ApiClient = class {
   }
   /** 清理某路径 beforeRevision 之前的历史版本（E2EE 迁移：密文验证后清明文）。 */
   async purgeHistory(path, beforeRevision) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/history?path=${encodeURIComponent(path)}&beforeRevision=${beforeRevision}`,
       method: "DELETE",
       headers: this.headers(),
@@ -1215,7 +1322,7 @@ var ApiClient = class {
    * 会把客户端逼进 delete+upsert 退化，历史嫁接到死对象身上。
    */
   async rename(fromPath, toPath, baseMetaGeneration, meta, operationId) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/file/rename`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json", ...this.opHeader(operationId) }),
@@ -1241,7 +1348,7 @@ var ApiClient = class {
    * 随后再用返回的 revision 作为 baseRevision 上传新内容。
    */
   async restore(fileId, params, operationId) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/files/${encodeURIComponent(fileId)}/restore`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json", ...this.opHeader(operationId) }),
@@ -1259,7 +1366,7 @@ var ApiClient = class {
   }
   /** 信封升级完成：服务器验证全部 HEAD 为 LSE3 后把仓库下限提升到 3（ADR-006）。 */
   async completeEnvelopeUpgrade() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/envelope/complete`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1270,9 +1377,33 @@ var ApiClient = class {
     return res.json;
   }
   // ---------- 元数据加密（协议 v6，ADR-003） ----------
+  /**
+   * 回收站（服务端 0.20：GET /api/v1/trash）：本仓库仍保留的删除记录。
+   *
+   * 0.20.1（复审 PL-02）：路径加密仓库显式恢复时，LSM1 信封里的元数据世代要与服务器恢复后的值
+   * （墓碑的值 + 1）一致，否则之后的改名会因 CAS 世代对不上而失败。只读；旧服务器 404。
+   */
+  async trash() {
+    const res = await request({
+      url: `${this.base()}/api/v1/trash`,
+      method: "GET",
+      headers: this.headers(),
+      throw: false
+    });
+    if (res.status !== 200) throw apiError(res.status, "trash failed", res.text);
+    const body = res.json;
+    return (body.items ?? []).map((t) => ({
+      fileId: typeof t.fileId === "string" ? t.fileId : "",
+      path: typeof t.path === "string" ? t.path : "",
+      deletionRevision: Number(t.deletionRevision ?? 0),
+      contentGeneration: Number(t.contentGeneration ?? 0),
+      metaGeneration: Number(t.metaGeneration ?? 0),
+      restorable: t.restorable === true
+    }));
+  }
   /** 轻量获取文件元数据（改名变更无需下载内容）。 */
   async getFileMeta(path) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/file/meta?path=${encodeURIComponent(path)}`,
       method: "GET",
       headers: this.headers(),
@@ -1284,7 +1415,7 @@ var ApiClient = class {
   }
   /** 续租迁移（计划书 §5.4）：owner 在长迁移中周期调用。 */
   async renewMigrationLease() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/renew`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1296,7 +1427,7 @@ var ApiClient = class {
   }
   /** 显式接管租约已过期的迁移（绝不自动发生，计划书 §5.4）。 */
   async takeoverMigration(migrationId) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/takeover`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1308,7 +1439,7 @@ var ApiClient = class {
   }
   /** 迁移进度与状态（journal 汇总）。 */
   async metaStatus() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/status`,
       method: "GET",
       headers: this.headers(),
@@ -1319,7 +1450,7 @@ var ApiClient = class {
   }
   /** 单对象伪名化（幂等，断点续传安全）。 */
   async migrateObjectMeta(fromPath, metaEnc, canonicalHash) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/migrate`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1331,7 +1462,7 @@ var ApiClient = class {
   }
   /** 列出仍带明文寻址名的删除记录（迁移 owner 专用）。 */
   async listPlaintextTombstones() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/tombstones`,
       method: "GET",
       headers: this.headers(),
@@ -1346,7 +1477,7 @@ var ApiClient = class {
    * 这正是 v0.12.0「删掉 tombstone 抹明文」造成静默复活的正解。
    */
   async migrateTombstone(fileId, canonicalHash) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/migrate-tombstone`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1357,7 +1488,7 @@ var ApiClient = class {
   }
   /** 预检：只跑服务端验证器，不改状态。 */
   async validateMetaMigration() {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/validate`,
       method: "GET",
       headers: this.headers(),
@@ -1368,7 +1499,7 @@ var ApiClient = class {
     return { ok: body.ok, failures: body.failures ?? [] };
   }
   async metaTransition(action, confirmErase, migrationId) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/meta/${action}`,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1378,8 +1509,13 @@ var ApiClient = class {
     if (res.status !== 200) throw metaTransitionError(res.status, action, res.text);
     return res.json;
   }
+  /**
+   * 删除（产生 tombstone）。baseRevision 是 CAS 前提：远端已被别人改过 → 409。
+   * 返回 tombstone 的 revision 与 sequence（0.20 起调用方可据此识别「自己的」变更；
+   * 旧调用方忽略返回值即可）。
+   */
   async remove(path, baseRevision) {
-    const res = await (0, import_obsidian.requestUrl)({
+    const res = await request({
       url: `${this.base()}/api/v1/file`,
       method: "DELETE",
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -1389,6 +1525,8 @@ var ApiClient = class {
     if (res.status === 409) throw new ConflictError(parseConflict(res.text, path));
     if (res.status === 404) throw new NotFoundError();
     if (res.status !== 200) throw new ApiError(res.status, `delete ${path} failed: HTTP ${res.status}`);
+    const body = tryJson(res.text);
+    return { revision: num(body?.revision), sequence: num(body?.sequence) };
   }
 };
 function parseConflict(text, path) {
@@ -1427,7 +1565,7 @@ function apiError(status, prefix, text) {
   );
 }
 async function enrollDevice(serverUrl, secret, name) {
-  const res = await (0, import_obsidian.requestUrl)({
+  const res = await request({
     url: `${serverUrl.replace(/\/+$/, "")}/enroll`,
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1437,6 +1575,61 @@ async function enrollDevice(serverUrl, secret, name) {
   if (res.status === 404) throw new ApiError(404, "The registration credential is invalid or expired — regenerate the pairing QR code on the old device");
   if (res.status !== 200) throw new ApiError(res.status, `device enroll failed: HTTP ${res.status}`);
   return res.json;
+}
+function trimServer(serverUrl) {
+  let s = serverUrl.trim();
+  while (s.endsWith("/")) s = s.slice(0, -1);
+  return s;
+}
+async function fetchPairingEnvelope(serverUrl, pairId) {
+  const res = await request({
+    url: `${trimServer(serverUrl)}/api/v2/pairings/${encodeURIComponent(pairId)}/envelope`,
+    method: "GET",
+    throw: false
+  });
+  if (res.status === 401 || res.status === 403 || res.status === 405 || res.status === 501) return { kind: "unsupported" };
+  const body = tryJson(res.text);
+  if (res.status === 404 || res.status === 410) {
+    return { kind: "gone", code: typeof body?.code === "string" ? body.code : "NOT_FOUND" };
+  }
+  if (res.status !== 200) throw apiError(res.status, "pairing envelope failed", res.text);
+  if (typeof body?.ciphertext !== "string") throw new ApiError(res.status, "pairing envelope: malformed response");
+  return {
+    kind: "ok",
+    ciphertext: body.ciphertext,
+    expiresAt: num(body.expiresAt),
+    state: typeof body.state === "string" ? body.state : "issued"
+  };
+}
+async function redeemDeviceEnrollment(serverUrl, req) {
+  let res;
+  try {
+    res = await request({
+      url: `${trimServer(serverUrl)}/api/v2/device-enrollments/redeem`,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+      throw: false
+    });
+  } catch (e) {
+    return { kind: "network", message: e instanceof Error ? e.message : String(e) };
+  }
+  if (res.status >= 500) return { kind: "network", message: `HTTP ${res.status}` };
+  const body = tryJson(res.text);
+  if (res.status !== 200 && res.status !== 201) {
+    return { kind: "rejected", status: res.status, code: typeof body?.code === "string" ? body.code : "NOT_FOUND" };
+  }
+  if (typeof body?.deviceCredential !== "string" || typeof body?.vaultId !== "string") {
+    return { kind: "rejected", status: res.status, code: "MALFORMED_RESPONSE" };
+  }
+  return {
+    kind: "ok",
+    deviceId: typeof body.deviceId === "string" ? body.deviceId : "",
+    vaultId: body.vaultId,
+    vaultIdentity: typeof body.vaultIdentity === "string" ? body.vaultIdentity : void 0,
+    scopes: Array.isArray(body.scopes) ? body.scopes.join(",") : typeof body.scopes === "string" ? body.scopes : "",
+    deviceCredential: body.deviceCredential
+  };
 }
 function isLoopbackUrl(url) {
   const m = /^https?:\/\/(\[[^\]]+\]|[^/:?#]+)/i.exec(url.trim());
@@ -1569,7 +1762,13 @@ var FP = {
   /** bootstrap 即将标记完成 */
   bootstrapBeforeComplete: "bootstrap.before-complete",
   /** 迁移即将 complete */
-  migrationBeforeComplete: "migration.before-complete"
+  migrationBeforeComplete: "migration.before-complete",
+  /** 完整替换作业：restore 意图已落盘、请求尚未发出（0.20.1 / PL-05） */
+  replaceBeforeRestore: "replace.before-restore-request",
+  /** 完整替换作业：restore 的服务器结果已收到、尚未落盘 */
+  replaceBeforeRestorePersist: "replace.before-restore-persist",
+  /** 完整替换作业：条目的最终上传响应已收到、条目结果尚未落盘 */
+  replaceAfterUpload: "replace.after-upload-before-persist"
 };
 
 // src/utils/vault-path.ts
@@ -1908,15 +2107,32 @@ var LocalCommitter = class {
 // src/crypto/keyring.ts
 var E2eeLockedError = class extends Error {
   constructor() {
-    super("End-to-end encryption is enabled — please unlock first (Unlock E2EE)");
+    super("The vault is locked — please unlock it first (command \"Unlock Vault\")");
     this.name = "E2eeLockedError";
   }
 };
-var Keyring = class {
+var KeySessionChangedError = class extends E2eeLockedError {
   constructor() {
+    super();
+    this.message = "The key session has changed (locked, vault switched, or connection changed), so this operation was voided. Please unlock again and retry";
+    this.name = "KeySessionChangedError";
+  }
+};
+function sameKeyMaterial(a, b) {
+  return a !== null && b !== null && a.wrappedKey === b.wrappedKey && a.salt === b.salt;
+}
+var Keyring = class {
+  constructor(deps = {}) {
     this.vmk = null;
     this.currentDoc = null;
     this.cachedMetaKeys = null;
+    this.gen = 0;
+    this.ctxGen = 0;
+    /** 解锁尝试的发起序号与最近一次安装的序号（按发起顺序安装，不回退） */
+    this.attemptSeq = 0;
+    this.installedAttempt = 0;
+    this.disposed = false;
+    this.unwrap = deps.unwrap ?? unlockVaultKey;
   }
   get doc() {
     return this.currentDoc;
@@ -1930,66 +2146,155 @@ var Keyring = class {
   get needsUnlock() {
     return this.enabled && !this.unlocked;
   }
-  /** 更新文档；密钥材料变化时使已解锁的 VMK 失效。 */
+  /** 密钥会话代次（见类注释）。 */
+  get generation() {
+    return this.gen;
+  }
+  /** 连接上下文代次（见类注释）。 */
+  get contextGeneration() {
+    return this.ctxGen;
+  }
+  /** 已卸载：之后的一切解锁都作废。 */
+  get isDisposed() {
+    return this.disposed;
+  }
+  dropKey() {
+    this.vmk = null;
+    this.cachedMetaKeys = null;
+  }
+  /** 更新文档；密钥材料变化时使已解锁的 VMK 失效，并作废进行中的解锁与派生。 */
   setDoc(doc) {
-    const sameKeyMaterial = doc !== null && this.currentDoc !== null && doc.wrappedKey === this.currentDoc.wrappedKey && doc.salt === this.currentDoc.salt;
+    const same = sameKeyMaterial(doc, this.currentDoc) || doc === null && this.currentDoc === null;
     this.currentDoc = doc;
-    if (!sameKeyMaterial) {
-      this.vmk = null;
-      this.cachedMetaKeys = null;
+    if (!same) {
+      this.gen++;
+      this.dropKey();
     }
   }
-  /** 迁移流程中直接采用已解锁的密钥。 */
-  adopt(doc, vmk) {
+  /**
+   * 迁移流程中直接采用已解锁的密钥（新的密钥会话：进行中的解锁与派生作废）。
+   *
+   * expectContext：调用方在流程开始时记下的连接上下文代次。流程里有网络往返
+   * （取文档 → 解包 / 生成 → 上传），期间换了服务器、凭据或仓库，就不能把旧连接上
+   * 取回的文档与钥匙装进来。
+   */
+  adopt(doc, vmk, expectContext) {
+    if (this.disposed) throw new KeySessionChangedError();
+    if (expectContext !== void 0 && expectContext !== this.ctxGen) throw new KeySessionChangedError();
+    this.gen++;
     this.currentDoc = doc;
     this.vmk = vmk;
     this.cachedMetaKeys = null;
   }
-  async unlock(password) {
-    if (!this.currentDoc) return false;
-    const key = await unlockVaultKey(this.currentDoc, password);
-    if (!key) return false;
+  /**
+   * 用密码解锁当前文档。PBKDF2 期间会话一旦变化（锁定、换文档、换连接、卸载、调用方取消，
+   * 或一个更晚发起的解锁已经装好了钥匙），结果作废并返回 stale——钥匙不安装、也不报「密码错误」。
+   */
+  async unlock(password, opts = {}) {
+    const doc = this.currentDoc;
+    if (doc === null) return "no-doc";
+    if (this.disposed) return "stale";
+    const startGen = this.gen;
+    const attempt = ++this.attemptSeq;
+    const key = await this.unwrap(doc, password);
+    if (this.disposed || startGen !== this.gen || !sameKeyMaterial(doc, this.currentDoc) || attempt < this.installedAttempt || opts.cancelled?.() === true) {
+      return "stale";
+    }
+    if (key === null) return "wrong-password";
     this.vmk = key;
     this.cachedMetaKeys = null;
+    this.installedAttempt = attempt;
+    return "unlocked";
+  }
+  /**
+   * 用可恢复密钥持久化材料还原的原始 VMK 解锁（raw 由调用方负责清零）。
+   * 同样核对代次：导入期间会话变了 → 不安装，返回 false。
+   */
+  async unlockWithRaw(raw) {
+    if (this.disposed) return false;
+    const startGen = this.gen;
+    const doc = this.currentDoc;
+    const key = await importVmk(raw);
+    const sameDoc = doc === null ? this.currentDoc === null : sameKeyMaterial(doc, this.currentDoc);
+    if (this.disposed || startGen !== this.gen || !sameDoc) return false;
+    this.vmk = key;
+    this.cachedMetaKeys = null;
+    this.installedAttempt = ++this.attemptSeq;
     return true;
   }
-  /** 用 Trusted Device 恢复的原始 VMK 解锁（raw 由调用方负责清零）。 */
-  async unlockWithRaw(raw) {
-    this.vmk = await importVmk(raw);
-    this.cachedMetaKeys = null;
-  }
+  /** 锁定：丢弃钥匙，并让一切进行中的解锁与派生作废。 */
   lock() {
-    this.vmk = null;
-    this.cachedMetaKeys = null;
+    this.gen++;
+    this.dropKey();
+  }
+  /**
+   * 作废进行中的解锁与派生，但**保留**已安装的钥匙。
+   *
+   * 用于「同一仓库、凭据变了」：v0.18 起重置 Token 后的恢复路径要求钥匙原样保留
+   * （填新 Token → 测试连接 → 继续同步，不必重新输入仓库密码）。真正换了仓库时，
+   * vaultId 对账（adoptRepoIdentity）与密钥文档刷新会再锁定。
+   */
+  invalidatePending() {
+    this.gen++;
+  }
+  /**
+   * 连接上下文变化（换服务器 / 换凭据 / 切库 / 导入新连接 / 重新接入）。
+   * lock=true 时同时锁定并丢弃缓存的密钥文档——旧仓库的钥匙与文档绝不跟到新仓库。
+   */
+  switchContext(opts) {
+    this.ctxGen++;
+    this.gen++;
+    if (opts.lock) {
+      this.dropKey();
+      this.currentDoc = null;
+    }
+  }
+  /** 插件卸载：锁定并拒绝之后的一切安装。 */
+  dispose() {
+    this.disposed = true;
+    this.ctxGen++;
+    this.gen++;
+    this.dropKey();
   }
   requireKey() {
     if (!this.vmk) throw new E2eeLockedError();
     return this.vmk;
   }
-  /**
-   * 元数据密钥（v9.3 三期）：HKDF 从 VMK 派生，懒加载缓存。
-   * VMK 原始字节仅在派生瞬间存在，用完立即清零。
-   */
-  /** 重置凭证（v0.18）：未解锁返回 null（不该为了登记去打扰用户解锁）。 */
+  /** 重置凭证（v0.18）：未解锁返回 null（不该为了登记去打扰用户解锁）；派生期间会话变了同样返回 null。 */
   async resetAuth() {
-    if (!this.vmk) return null;
-    const raw = await exportVmkRaw(this.vmk);
+    const vmk = this.vmk;
+    if (!vmk) return null;
+    const startGen = this.gen;
+    const raw = await exportVmkRaw(vmk);
     try {
-      return await deriveResetAuth(raw);
+      const value = await deriveResetAuth(raw);
+      return startGen === this.gen && this.vmk === vmk ? value : null;
     } finally {
       raw.fill(0);
     }
   }
+  /**
+   * 元数据密钥（v9.3 三期）：HKDF 从 VMK 派生，懒加载缓存。
+   * VMK 原始字节仅在派生瞬间存在，用完立即清零。
+   *
+   * 派生是异步的：期间被锁定或换了钥匙，晚到的派生结果**绝不**写进缓存
+   * （否则锁定后再解锁另一个仓库，会拿着旧仓库的元数据密钥去加解密路径）。
+   */
   async metaKeys() {
-    if (!this.vmk) throw new E2eeLockedError();
+    const vmk = this.vmk;
+    if (!vmk) throw new E2eeLockedError();
     if (this.cachedMetaKeys) return this.cachedMetaKeys;
-    const raw = await exportVmkRaw(this.vmk);
+    const startGen = this.gen;
+    const raw = await exportVmkRaw(vmk);
+    let keys;
     try {
-      this.cachedMetaKeys = await deriveMetaKeys(raw);
+      keys = await deriveMetaKeys(raw);
     } finally {
       raw.fill(0);
     }
-    return this.cachedMetaKeys;
+    if (startGen !== this.gen || this.vmk !== vmk) throw new KeySessionChangedError();
+    this.cachedMetaKeys = keys;
+    return keys;
   }
 };
 
@@ -2359,15 +2664,17 @@ async function uploadFromPlain(ctx, path, plain, baseRevision, mtime, action = "
     }
     {
       const tracked = ctx.store.get(path);
-      const fileId = tracked?.fileId === void 0 ? await reserveFileId(ctx, path) : requireFileId(tracked.fileId, `upload(${path}).fileId`);
-      const knownGen = tracked?.fileId === fileId ? tracked?.generation ?? 0 : 0;
+      const explicit = opts?.identity;
+      const fileId = explicit !== void 0 ? requireFileId(explicit.fileId, `upload(${path}).identity.fileId`) : tracked?.fileId === void 0 ? await reserveFileId(ctx, path) : requireFileId(tracked.fileId, `upload(${path}).fileId`);
+      const established = explicit !== void 0 ? explicit.remote === "established" : tracked !== void 0;
+      const knownGen = explicit !== void 0 ? explicit.generation ?? 0 : tracked?.fileId === fileId ? tracked?.generation ?? 0 : 0;
       generation = Math.max(knownGen, opts?.generationFloor ?? 0) + 1;
       const binding3 = { vaultId: bind.vaultId, keyEpoch: bind.keyEpoch, fileId, generation };
       payload = ctx.padsSize(path) ? await encryptFileV4(ctx.e2ee.requireKey(), binding3, plain, true) : await encryptFileV3(ctx.e2ee.requireKey(), binding3, plain);
       sendFileId = fileId;
       if (metaEncrypted(ctx)) {
         serverPath = fileId;
-        if (!tracked) {
+        if (!established) {
           const keys = await ctx.e2ee.metaKeys();
           metaGeneration = 1;
           meta = {
@@ -2379,7 +2686,7 @@ async function uploadFromPlain(ctx, path, plain, baseRevision, mtime, action = "
             canonicalHash: await canonicalPathHmac(keys, path)
           };
         } else {
-          metaGeneration = tracked.metaGeneration;
+          metaGeneration = explicit !== void 0 ? explicit.metaGeneration : tracked?.metaGeneration;
         }
       }
     }
@@ -2393,7 +2700,8 @@ async function uploadFromPlain(ctx, path, plain, baseRevision, mtime, action = "
     ctx.reportedMtime(mtime),
     action,
     sendFileId,
-    meta
+    meta,
+    opts?.operationId
   );
   const confirmed = optionalFileId(res.fileId, `upload(${path}).fileId`) ?? sendFileId;
   if (sendFileId !== void 0 && confirmed !== sendFileId) {
@@ -2401,15 +2709,19 @@ async function uploadFromPlain(ctx, path, plain, baseRevision, mtime, action = "
       `The fileId returned by the server does not match the identity used for this encryption (${path}), sync stopped so that undecryptable content is not written`
     );
   }
+  const replayed = opts?.operationId !== void 0 && typeof res.hash === "string" && res.hash !== "" && res.hash !== cipherHash;
   return {
     revision: res.revision,
-    cipherHash,
+    cipherHash: replayed ? res.hash : cipherHash,
     sequence: res.sequence,
     fileId: confirmed,
-    generation,
+    generation: replayed && typeof res.contentGeneration === "number" ? res.contentGeneration : generation,
     metaGeneration,
     serverPseudonym: metaEncrypted(ctx) ? serverPath : void 0
   };
+}
+async function decodeSnapshot(ctx, path, dl) {
+  return decode(ctx, path, dl, { enforceGeneration: false });
 }
 
 // src/sync/conflict.ts
@@ -3747,7 +4059,15 @@ function skip(note, reason) {
   if (note) note.reason = reason;
   return "skipped";
 }
+function isStaleReplay(ctx, change) {
+  if (change.fileId === void 0 || change.revision <= 0) return false;
+  const at = ctx.store.pathByFileId(change.fileId);
+  if (at === void 0) return false;
+  const tracked = ctx.store.get(at);
+  return tracked !== void 0 && change.revision < (tracked.revision ?? 0);
+}
 async function applyRemoteChange(ctx, change, note) {
+  if (isStaleReplay(ctx, change)) return skip(note, "stale-replay-of-known-revision");
   let path = change.path;
   let serverPath;
   if (metaEncrypted(ctx) && HEX32.test(change.path)) {
@@ -3838,6 +4158,9 @@ Move the folder aside and it will be filled in automatically`);
       ctx.store.markDeleted(path);
       ctx.store.clearPendingDelete(path);
       return skip(note, "delete-of-untracked-file");
+    }
+    if (!tracked && ctx.store.collidingPath(path) !== void 0) {
+      return skip(note, "delete-hits-alias-of-another-tracked-file");
     }
     const localData2 = await adapter.readBinary(path);
     const localHash2 = await sha256Hex(localData2);
@@ -3966,18 +4289,29 @@ Run "Resolve conflicts" to handle it`);
 //          $ gio trash /home/adam/vault-dell/ZZ.md
 //          Unable to trash file ... across filesystem boundaries
 //
-//      So `adapter.trashSystem()` returns false for every file in the vault
-//      on the Dell, and Obsidian's own trash API cannot cope with it either.
+//      So `adapter.trashSystem()` fails for every file in the vault on the
+//      Dell, and Obsidian's own trash API cannot cope with it either.
+//
+// MEASURED ON THE DELL
+//   gio trash <real path>                  -> works
+//   gio trash <bind-mount path>            -> "across filesystem boundaries"
+//   adapter.trashSystem(<real path>)       -> works, the file lands in ~/.local/share/Trash
+//   adapter.trashSystem(<bind-mount path>) -> fails
+//   app.fileManager.trashFile(...)         -> resolves, the file does not move
+//   app.vault.adapter.exists(...)          -> LAGS: still reports the file
+//                                             after it has been moved
 //
 // THE FIX
-//   Never trust the promise -- check that the file is gone after every
-//   attempt, and try the alternatives in order:
+//   Never trust the promise -- check that the file is really gone after every
+//   attempt, using the FILESYSTEM as the source of truth (Obsidian's index
+//   and its adapter can lag behind a move), and try the alternatives in
+//   order:
 //
-//     1. `fileManager.trashFile()`  (works on the Mac)
-//     2. `adapter.trashSystem(<absolute path>)`   -- the OS trash
+//     1. `fileManager.trashFile()`  -- Obsidian's own trash (works on the Mac)
+//     2. `adapter.trashSystem(<absolute path>)` -- the OS trash
 //     3. `adapter.trashSystem(<path through the mount's source>)` -- the OS
-//        trash again, but addressed through the real path of the file. This
-//        is what makes the OS trash work on the Dell. The candidate path is
+//        trash again, addressed through the real path of the file. This is
+//        what makes the OS trash work on the Dell. The candidate path is
 //        only used when it resolves to the same inode and device, so it can
 //        never point at a different file.
 //     4. `adapter.trashLocal(<vault-relative path>)` -- the vault's own
@@ -3991,9 +4325,18 @@ Run "Resolve conflicts" to handle it`);
 //   a complete, self-contained function declaration -- it must not depend on
 //   anything from the surrounding bundle scope.
 async function trashLocal(app, path) {
-  /* litesync-en: every trash attempt is verified against the filesystem. */
+  /* litesync-en:trash-fix/v2 -- every trash attempt is verified against the
+     filesystem. Obsidian's index lags behind a move, so the disk decides. */
   const adapter = app.vault.adapter;
+  const fs = require("fs");
   const gone = async () => {
+    // Obsidian's index can lag behind a move, so the filesystem decides.
+    try {
+      const abs = await adapter.getFullPath(path);
+      if (!fs.existsSync(abs)) return true;
+    } catch {
+      /* no absolute path to check */
+    }
     try {
       return !(await adapter.stat(path));
     } catch {
@@ -4012,7 +4355,6 @@ async function trashLocal(app, path) {
   // different path when it is provably the same file.
   const throughMount = (p) => {
     try {
-      const fs = require("fs");
       const entries = fs
         .readFileSync("/proc/self/mountinfo", "utf8")
         .split("\n")
@@ -4263,44 +4605,128 @@ async function renameMetadata(ctx, tracked, toPath) {
     canonicalHash: await canonicalPathHmac(keys, toPath)
   };
 }
-async function restoreObject(ctx, path, server) {
-  if (!server.fileId) return null;
-  const tracked = ctx.store.get(path);
-  const nextGen = Math.max(server.contentGeneration ?? 0, tracked?.generation ?? 0) + 1;
+async function requestRestore(ctx, req) {
   let meta;
-  let pseudonym = path;
+  let pseudonym = req.path;
   if (metaEncrypted(ctx)) {
     const bind = e2eeBinding(ctx);
-    if (!bind) return null;
+    if (!bind) throw new EnvelopeBindingMissingError(req.path);
     const keys = await ctx.e2ee.metaKeys();
-    pseudonym = server.fileId;
+    pseudonym = req.fileId;
     meta = {
       metaEnc: await encryptMeta(
         keys,
-        { vaultId: bind.vaultId, keyEpoch: bind.keyEpoch, fileId: server.fileId, metaGeneration: 1 },
-        { path }
+        { vaultId: bind.vaultId, keyEpoch: bind.keyEpoch, fileId: req.fileId, metaGeneration: req.metaGeneration ?? 1 },
+        { path: req.path }
       ),
-      canonicalHash: await canonicalPathHmac(keys, path)
+      canonicalHash: await canonicalPathHmac(keys, req.path)
     };
   }
-  const out = await ctx.client.restore(server.fileId, {
+  const out = await ctx.client.restore(
+    req.fileId,
+    {
+      expectedTombstoneRevision: req.expectedTombstoneRevision,
+      contentGeneration: req.contentGeneration,
+      pseudonym,
+      metaEnc: meta?.metaEnc,
+      canonicalHash: meta?.canonicalHash
+    },
+    req.operationId
+  );
+  return {
+    fileId: out.fileId,
+    path: out.path,
+    revision: out.revision,
+    sequence: out.sequence ?? 0,
+    metaGeneration: out.metaGeneration,
+    metaEnc: meta?.metaEnc
+  };
+}
+async function tombstoneFacts(ctx, fileId) {
+  try {
+    const t = (await ctx.client.trash()).find((x) => x.fileId === fileId);
+    return t === void 0 ? null : { contentGeneration: t.contentGeneration, metaGeneration: t.metaGeneration };
+  } catch (e) {
+    if (e instanceof E2eeLockedError) throw e;
+    ctx.log(`restore: trash lookup unavailable (${e instanceof Error ? e.message : String(e)})`);
+    return null;
+  }
+}
+async function alignRestoredMeta(ctx, p) {
+  const bind = e2eeBinding(ctx);
+  if (!bind) throw new EnvelopeBindingMissingError(p.path);
+  const keys = await ctx.e2ee.metaKeys();
+  const metaEnc = await encryptMeta(
+    keys,
+    { vaultId: bind.vaultId, keyEpoch: bind.keyEpoch, fileId: p.fileId, metaGeneration: p.serverMetaGeneration + 1 },
+    { path: p.path }
+  );
+  const canonicalHash = await canonicalPathHmac(keys, p.path);
+  try {
+    const out = await ctx.client.rename(p.pseudonym, p.pseudonym, p.serverMetaGeneration, { metaEnc, canonicalHash }, p.operationId);
+    ctx.log(`restore: aligned metaGeneration ${p.serverMetaGeneration} -> ${out.metaGeneration} (${p.pseudonym.slice(0, 8)}\u2026)`);
+    return { metaGeneration: out.metaGeneration, metaFingerprint: await metaFingerprintOf(metaEnc), sequence: out.sequence };
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 412) {
+      const meta = await ctx.client.getFileMeta(p.pseudonym);
+      const dec = await decryptMeta(keys, meta.metaEnc, bind.vaultId, p.fileId);
+      if (dec !== null && dec.meta.path === p.path && dec.metaGeneration === meta.metaGeneration) {
+        return { metaGeneration: dec.metaGeneration, metaFingerprint: await metaFingerprintOf(meta.metaEnc), sequence: 0 };
+      }
+    }
+    throw e;
+  }
+}
+async function restoreObject(ctx, path, server, operationId) {
+  if (!server.fileId) return null;
+  const tracked = ctx.store.get(path);
+  const meta = metaEncrypted(ctx);
+  if (meta && !e2eeBinding(ctx)) return null;
+  const facts = meta ? await tombstoneFacts(ctx, server.fileId) : null;
+  const nextGen = Math.max(server.contentGeneration ?? 0, tracked?.generation ?? 0, facts?.contentGeneration ?? 0) + 1;
+  const envelopeMetaGen = (facts?.metaGeneration ?? (tracked?.fileId === server.fileId ? tracked.metaGeneration : void 0) ?? 0) + 1;
+  const out = await requestRestore(ctx, {
+    path,
+    fileId: server.fileId,
     expectedTombstoneRevision: server.revision,
     contentGeneration: nextGen,
-    pseudonym,
-    metaEnc: meta?.metaEnc,
-    canonicalHash: meta?.canonicalHash
+    metaGeneration: envelopeMetaGen,
+    operationId
   });
+  let metaGeneration = meta ? envelopeMetaGen : out.metaGeneration;
+  let metaFingerprint = meta && out.metaEnc ? await metaFingerprintOf(out.metaEnc) : void 0;
+  if (meta && out.metaGeneration !== void 0 && out.metaGeneration !== envelopeMetaGen) {
+    const aligned = await alignRestoredMeta(ctx, {
+      path,
+      fileId: out.fileId,
+      pseudonym: out.path,
+      serverMetaGeneration: out.metaGeneration,
+      operationId: operationId ? `${operationId}-m` : void 0
+    });
+    metaGeneration = aligned.metaGeneration;
+    metaFingerprint = aligned.metaFingerprint;
+  }
   ctx.store.update(path, {
     fileId: out.fileId,
     revision: out.revision,
     generation: nextGen,
-    ...metaEncrypted(ctx) ? { metaGeneration: 1 } : { metaGeneration: out.metaGeneration },
-    serverPseudonym: metaEncrypted(ctx) ? out.path : void 0
+    metaGeneration,
+    ...metaFingerprint !== void 0 ? { metaFingerprint } : {},
+    serverPseudonym: meta ? out.path : void 0
   });
-  return { fileId: out.fileId, revision: out.revision };
+  return { fileId: out.fileId, revision: out.revision, sequence: out.sequence };
 }
 var MOBILE_LARGE_FILE_WARNING_BYTES = 50 << 20;
 var warnedLargeFiles = /* @__PURE__ */ new Set();
+var lastQuotaNoticeAt = 0;
+function notifyQuotaExceeded(ctx, path) {
+  const now = Date.now();
+  if (now - lastQuotaNoticeAt < 10 * 6e4) return;
+  lastQuotaNoticeAt = now;
+  ctx.notify(
+    `\u670D\u52A1\u5668\u4E0A\u7684\u8D26\u53F7\u5B58\u50A8\u914D\u989D\u5DF2\u7528\u5B8C\uFF1A\u300C${path}\u300D\u7B49\u4FEE\u6539\u6682\u65F6\u6CA1\u6709\u4E0A\u4F20\uFF08\u672C\u5730\u6587\u4EF6\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002\u5220\u9664\u4E0D\u9700\u8981\u7684\u6587\u4EF6\u6216\u6E05\u7406\u5386\u53F2\u7248\u672C\u540E\u4F1A\u81EA\u52A8\u7EE7\u7EED\uFF1B\u4E5F\u53EF\u4EE5\u8054\u7CFB\u7BA1\u7406\u5458\u8C03\u6574\u914D\u989D\u3002`
+  );
+}
 async function pushUpsert(ctx, path) {
   if (ctx.store.getConflict(path)) return "skipped";
   const adapter = ctx.app.vault.adapter;
@@ -4338,8 +4764,8 @@ async function pushUpsert(ctx, path) {
       const server = e.server;
       if (server.deleted) {
         if (!tracked) {
-          const stale = await isStaleResurrection(ctx, path, hash, server);
-          if (stale) {
+          const stale2 = await isStaleResurrection(ctx, path, hash, server);
+          if (stale2) {
             ctx.store.setPendingDelete(path);
             ctx.notify(
               `A stale copy of a deleted file was detected and will not be re-uploaded: ${path}
@@ -4407,6 +4833,10 @@ Run "Resolve conflicts" to handle it`);
       return kept === null ? "skipped" : "conflict";
     }
     if (e instanceof ApiError && e.status === 413) {
+      if (e.is("QUOTA_EXCEEDED")) {
+        notifyQuotaExceeded(ctx, path);
+        return "skipped";
+      }
       ctx.notify(`Skipped large file (over the server size limit): ${path}`);
       return "skipped";
     }
@@ -4549,7 +4979,308 @@ async function pushDelete(ctx, path) {
   }
 }
 
+// src/sync/freshness.ts
+async function verifyFreshness(anchor, knownChain, cp, vaultId) {
+  const publicKey = anchor.devicePublicKeys[cp.body.signingDeviceId];
+  if (publicKey === void 0) {
+    return {
+      ok: false,
+      kind: "unknown-signer",
+      message: `checkpoint signed by an unknown device ${cp.body.signingDeviceId.slice(0, 8)}… signed; please add that device to the trust set via pairing first`
+    };
+  }
+  if (anchor.revokedDevices.includes(cp.body.signingDeviceId)) {
+    return {
+      ok: false,
+      kind: "revoked-signer",
+      message: `checkpoint signed by a revoked device ${cp.body.signingDeviceId.slice(0, 8)}… signed, rejected`
+    };
+  }
+  if (!await verifyCheckpoint(publicKey, cp)) {
+    return { ok: false, kind: "bad-signature", message: "Checkpoint signature verification failed — sync stopped" };
+  }
+  if (cp.body.vaultId !== vaultId) {
+    return { ok: false, kind: "wrong-vault", message: "The checkpoint belongs to another vault — rejected" };
+  }
+  if (cp.body.repoEpoch !== anchor.repoEpoch) {
+    return {
+      ok: false,
+      kind: "epoch-mismatch",
+      message: "The checkpoint's repoEpoch does not match the local trust anchor; after disaster recovery the trust chain must be re-established"
+    };
+  }
+  if (cp.hash === anchor.checkpointHash) {
+    return { ok: true, kind: "same", checkpoint: cp };
+  }
+  if (cp.body.headSequence < anchor.headSequence) {
+    return {
+      ok: false,
+      kind: "rollback",
+      message: `The server's vault state is older than what this device has confirmed (head ${cp.body.headSequence} < confirmed ${anchor.headSequence}), sync stopped`
+    };
+  }
+  if (cp.body.headSequence === anchor.headSequence) {
+    return {
+      ok: false,
+      kind: "fork",
+      message: `Two different vault states at the same head sequence (${cp.body.headSequence}) — the server may be showing different devices different histories; sync stopped`
+    };
+  }
+  if (!knownChain.includes(cp.body.previousCheckpointHash)) {
+    return {
+      ok: false,
+      kind: "broken-chain",
+      message: "The checkpoint cannot be connected to the history this device knows; that usually means the server holds a parallel history — sync stopped"
+    };
+  }
+  return { ok: true, kind: "extends", checkpoint: cp };
+}
+function advanceAnchor(anchor, knownChain, cp, limit = 64) {
+  const chain = [...knownChain, cp.hash];
+  return {
+    anchor: { ...anchor, checkpointHash: cp.hash, headSequence: cp.body.headSequence, updatedAt: Date.now() },
+    chain: chain.slice(-limit)
+  };
+}
+
+// src/sync/checkpoint-sync.ts
+function localCheckpointObjects(ctx) {
+  const out = [];
+  for (const path of ctx.store.paths()) {
+    const fs = ctx.store.get(path);
+    if (fs?.fileId === void 0) continue;
+    out.push({
+      fileId: fs.fileId,
+      contentGeneration: fs.generation ?? 0,
+      metaGeneration: fs.metaGeneration ?? 0,
+      contentHash: fs.serverHash,
+      metadataHash: fs.metaFingerprint ?? "",
+      state: "live"
+    });
+  }
+  return out;
+}
+async function verifyCheckpointChain(ctx, serverHead) {
+  const anchor = ctx.store.state.trustAnchor;
+  if (anchor === null) return true;
+  if (serverHead !== void 0 && serverHead < anchor.headSequence) {
+    const msg = `\u670D\u52A1\u5668\u5F53\u524D\u7684\u4ED3\u5E93\u6C34\u4F4D\uFF08${serverHead}\uFF09\u4F4E\u4E8E\u672C\u8BBE\u5907\u5DF2\u786E\u8BA4\u7684\u68C0\u67E5\u70B9\uFF08${anchor.headSequence}\uFF09\uFF1A\u670D\u52A1\u5668\u53EF\u80FD\u88AB\u56DE\u9000\u5230\u4E86\u65E7\u72B6\u6001\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u540C\u6B65`;
+    ctx.gate.markIntegrityError(msg);
+    ctx.notify(msg);
+    ctx.log(`checkpoint: rejected (head ${serverHead} < anchor ${anchor.headSequence})`);
+    return false;
+  }
+  let bundle;
+  try {
+    bundle = await ctx.client.checkpoints(anchor.headSequence);
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
+      ctx.log("checkpoint: the server does not support signed checkpoints, so this round has no freshness protection");
+      return true;
+    }
+    throw e;
+  }
+  if (bundle.conflicting.length > 1) {
+    const msg = `Vault fork detected: at the same position there are ${bundle.conflicting.length} different signed states. The server may be showing different devices different histories — auto-sync stopped`;
+    ctx.gate.markIntegrityError(msg);
+    ctx.notify(msg);
+    return false;
+  }
+  const effective = {
+    ...anchor,
+    revokedDevices: [.../* @__PURE__ */ new Set([...anchor.revokedDevices, ...bundle.revokedDevices])]
+  };
+  let chain = ctx.store.state.checkpointChain;
+  for (const cp of bundle.checkpoints) {
+    const verdict = await verifyFreshness(effective, chain, cp, ctx.store.state.bootstrap.remoteVaultId ?? "");
+    if (!verdict.ok) {
+      ctx.gate.markIntegrityError(verdict.message);
+      ctx.notify(verdict.message);
+      ctx.log(`checkpoint: rejected (${verdict.kind})`);
+      return false;
+    }
+    if (verdict.kind === "same") continue;
+    const next = advanceAnchor(effective, chain, cp);
+    ctx.store.state.trustAnchor = next.anchor;
+    ctx.store.state.checkpointChain = next.chain;
+    chain = next.chain;
+    ctx.log(`checkpoint: adopted ${cp.hash.slice(0, 12)}\u2026 (head ${cp.body.headSequence})`);
+  }
+  return true;
+}
+async function publishCheckpoint(ctx) {
+  const anchor = ctx.store.state.trustAnchor;
+  const pkcs8 = ctx.signingKeyPkcs8?.();
+  if (anchor === null || !pkcs8) return;
+  const b = ctx.store.state.bootstrap;
+  const head = ctx.store.state.lastSequence;
+  if (head <= anchor.headSequence) return;
+  try {
+    const objects = localCheckpointObjects(ctx);
+    const body = {
+      version: 1,
+      vaultId: b.remoteVaultId ?? "",
+      repoEpoch: b.repoEpoch ?? "",
+      formatEpoch: b.formatEpoch ?? 1,
+      keyEpoch: b.keyEpoch ?? 0,
+      headSequence: head,
+      objectsRoot: await objectsRoot(objects),
+      objectCount: objects.length,
+      previousCheckpointHash: anchor.checkpointHash,
+      signingDeviceId: ctx.store.state.deviceId,
+      timestamp: Date.now()
+    };
+    const priv = await importSigningPrivateKey(pkcs8);
+    const signed = await signCheckpoint(priv, body);
+    await ctx.client.publishCheckpoint(signed);
+    ctx.store.state.trustAnchor = {
+      ...anchor,
+      checkpointHash: signed.hash,
+      headSequence: head,
+      updatedAt: Date.now()
+    };
+    ctx.store.state.checkpointChain = [...ctx.store.state.checkpointChain, signed.hash].slice(-64);
+    ctx.log(`checkpoint: published ${signed.hash.slice(0, 12)}\u2026 (head ${head}, ${objects.length} objects)`);
+  } catch (e) {
+    ctx.log(`checkpoint: publish failed (${e instanceof Error ? e.message : String(e)})`);
+  }
+}
+async function ensureSigningKeyRegistered(ctx, publicKeyB64) {
+  if (!publicKeyB64) return;
+  try {
+    await ctx.client.registerSigningKey(publicKeyB64);
+  } catch (e) {
+    ctx.log(`checkpoint: register signing key failed (${e instanceof Error ? e.message : String(e)})`);
+    return;
+  }
+  if (ctx.store.state.trustAnchor !== null) return;
+  if (ctx.store.state.bootstrap.mode !== "local-init") {
+    ctx.log("checkpoint: no trust chain established (this device is not the first device and needs a trusted anchor via pairing)");
+    return;
+  }
+  ctx.store.state.trustAnchor = {
+    repoEpoch: ctx.store.state.bootstrap.repoEpoch ?? "",
+    checkpointHash: "",
+    headSequence: 0,
+    devicePublicKeys: { [ctx.store.state.deviceId]: publicKeyB64 },
+    revokedDevices: [],
+    updatedAt: Date.now()
+  };
+  ctx.store.state.checkpointChain = [];
+  ctx.log("checkpoint: a genesis trust anchor was established (this device is the vault's first device)");
+}
+function rejected(reason, message) {
+  return { kind: "rejected", reason, message };
+}
+async function verifyInheritedTrust(ctx, server) {
+  const pending = ctx.store.state.pendingPairingTrust;
+  if (!pending) return { kind: "none" };
+  const a = pending.anchor;
+  if (!server.vaultId || pending.vaultIdentity !== server.vaultId) {
+    return rejected(
+      "vault-mismatch",
+      "The connection link checks out a different vault than the one the server points at now (the vault was deleted and recreated, or the server was replaced). The inherited checkpoint cannot be used for this vault."
+    );
+  }
+  if (!server.repoEpoch || a.repoEpoch !== server.repoEpoch) {
+    return rejected(
+      "epoch-mismatch",
+      "The server's vault epoch (repoEpoch) changed after the connection link was issued — usually a disaster-recovery restore from a backup. The inherited checkpoint describes the history from before the restore and cannot prove the current state."
+    );
+  }
+  if (server.headSequence < a.headSequence) {
+    return rejected(
+      "rollback",
+      `\u670D\u52A1\u5668\u73B0\u5728\u7ED9\u51FA\u7684\u4ED3\u5E93\u72B6\u6001\uFF08\u4F4D\u7F6E ${server.headSequence}\uFF09\u6BD4\u53D1\u884C\u8BBE\u5907\u5DF2\u7ECF\u786E\u8BA4\u8FC7\u7684\u68C0\u67E5\u70B9\uFF08\u4F4D\u7F6E ${a.headSequence}\uFF09\u66F4\u65E7\uFF1A\u670D\u52A1\u5668\u53EF\u80FD\u88AB\u56DE\u9000\u5230\u4E86\u65E7\u5907\u4EFD\u3002\u5DF2\u505C\u6B62\uFF0C\u672C\u8BBE\u5907\u4E00\u4E2A\u6587\u4EF6\u90FD\u6CA1\u6709\u5199\u3002`
+    );
+  }
+  let bundle;
+  try {
+    bundle = await ctx.client.checkpoints(a.checkpointHash ? Math.max(0, a.headSequence - 1) : 0);
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
+      return rejected(
+        "unsupported-server",
+        "The connection link claims to inherit a verified checkpoint, but this server does not provide signed checkpoints (too old or replaced), so it cannot be verified."
+      );
+    }
+    throw e;
+  }
+  if (bundle.repoEpoch && bundle.repoEpoch !== server.repoEpoch) {
+    return rejected("epoch-mismatch", "The checkpoint handed out by the server belongs to a different vault epoch and cannot be verified.");
+  }
+  if (bundle.conflicting.length > 1) {
+    return rejected(
+      "fork",
+      `\u670D\u52A1\u5668\u4E0A\u540C\u4E00\u4E2A\u4F4D\u7F6E\u5B58\u5728 ${bundle.conflicting.length} \u4EFD\u4E92\u4E0D\u76F8\u540C\u7684\u5DF2\u7B7E\u540D\u72B6\u6001\uFF1A\u5B83\u53EF\u80FD\u5BF9\u4E0D\u540C\u8BBE\u5907\u5C55\u793A\u4E86\u4E0D\u540C\u7684\u5386\u53F2\u3002`
+    );
+  }
+  let anchor = {
+    repoEpoch: a.repoEpoch,
+    checkpointHash: a.checkpointHash,
+    headSequence: a.headSequence,
+    devicePublicKeys: { ...a.devicePublicKeys },
+    revokedDevices: [...new Set(bundle.revokedDevices)],
+    updatedAt: Date.now()
+  };
+  let chain = [a.checkpointHash];
+  let sawAnchor = a.checkpointHash === "";
+  let extended = 0;
+  for (const cp of bundle.checkpoints) {
+    if (cp.hash === a.checkpointHash) {
+      const pub = anchor.devicePublicKeys[cp.body.signingDeviceId];
+      const genuine = pub !== void 0 && !anchor.revokedDevices.includes(cp.body.signingDeviceId) && await verifyCheckpoint(pub, cp) && cp.body.vaultId === server.vaultId && cp.body.repoEpoch === a.repoEpoch && cp.body.headSequence === a.headSequence;
+      if (!genuine) return rejected("bad-signature", "The \"checkpoint confirmed by the issuing device\" from the server does not match the one in the connection link.");
+      sawAnchor = true;
+      continue;
+    }
+    const verdict = await verifyFreshness(anchor, chain, cp, server.vaultId);
+    if (!verdict.ok) return rejected(verdict.kind, verdict.message);
+    if (verdict.kind === "same") continue;
+    const next = advanceAnchor(anchor, chain, cp);
+    anchor = next.anchor;
+    chain = next.chain;
+    extended++;
+  }
+  if (!sawAnchor) {
+    return rejected(
+      "anchor-missing",
+      `\u670D\u52A1\u5668\u4E0A\u627E\u4E0D\u5230\u53D1\u884C\u8BBE\u5907\u5DF2\u7ECF\u786E\u8BA4\u8FC7\u7684\u68C0\u67E5\u70B9\uFF08\u4F4D\u7F6E ${a.headSequence}\uFF09\uFF1A\u670D\u52A1\u5668\u7684\u5386\u53F2\u53EF\u80FD\u88AB\u56DE\u9000\u6216\u66FF\u6362\u8FC7\u3002`
+    );
+  }
+  if (anchor.headSequence > server.headSequence) {
+    return rejected(
+      "rollback",
+      `\u670D\u52A1\u5668\u58F0\u79F0\u7684\u4ED3\u5E93\u4F4D\u7F6E\uFF08${server.headSequence}\uFF09\u4F4E\u4E8E\u5B83\u81EA\u5DF1\u4FDD\u5B58\u7684\u5DF2\u7B7E\u540D\u68C0\u67E5\u70B9\uFF08${anchor.headSequence}\uFF09\uFF1A\u72B6\u6001\u88AB\u56DE\u9000\u4E86\u3002`
+    );
+  }
+  return { kind: "verified", anchor, chain, verifiedHead: anchor.headSequence, extended, receivedAt: pending.receivedAt };
+}
+function adoptVerifiedInheritedTrust(ctx, verdict, ownDeviceId, ownPublicKey) {
+  ctx.store.state.trustAnchor = {
+    ...verdict.anchor,
+    devicePublicKeys: { ...verdict.anchor.devicePublicKeys, ...ownPublicKey ? { [ownDeviceId]: ownPublicKey } : {} },
+    updatedAt: Date.now()
+  };
+  ctx.store.state.checkpointChain = [...verdict.chain].slice(-64);
+  ctx.log(`checkpoint: \u5DF2\u91C7\u7EB3\u6838\u9A8C\u901A\u8FC7\u7684\u914D\u5BF9\u7EE7\u627F\u951A\uFF08head ${verdict.verifiedHead}\uFF0C\u6CBF\u670D\u52A1\u5668\u5386\u53F2\u524D\u8FDB ${verdict.extended} \u6B65\uFF09`);
+}
+
 // src/bootstrap/bootstrap-manager.ts
+var InheritedTrustRejectedError = class extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+    this.name = "InheritedTrustRejectedError";
+  }
+};
+function assertInheritedTrust(ctx, pre) {
+  const v = pre.inheritedTrust;
+  if (v?.kind === "rejected") throw new InheritedTrustRejectedError(v.reason, v.message);
+  if (v === void 0 && ctx.store.state.pendingPairingTrust) {
+    throw new InheritedTrustRejectedError("unverified", "The trusted checkpoint inherited from the pairing package has not been verified: please reopen the setup wizard.");
+  }
+}
 async function preflight(ctx) {
   const info = await ctx.client.info();
   if (info.vaultId && ctx.store.paths().length > 0) {
@@ -4572,8 +5303,15 @@ async function preflight(ctx) {
   await ctx.store.save();
   await ctx.refreshE2ee();
   const snap = await ctx.client.snapshot();
+  const snapRepoEpoch = snap.repoEpoch ?? info.repoEpoch;
+  const inheritedTrust = await verifyInheritedTrust(ctx, {
+    vaultId: info.vaultId,
+    repoEpoch: snapRepoEpoch,
+    headSequence: Math.min(snap.sequence, info.headSequence ?? info.latestSequence)
+  });
+  if (inheritedTrust.kind === "rejected") ctx.log(`pairing: inherited trust rejected (${inheritedTrust.reason})`);
   let files = snap.files;
-  if (files.some((f) => f.metaEnc) && ctx.e2ee.unlocked) {
+  if (files.some((f) => f.metaEnc) && ctx.e2ee.unlocked && inheritedTrust.kind !== "rejected") {
     files = await resolveSnapshotPaths(ctx, files);
   }
   const remoteFiles = files.filter((f) => !ctx.ignores(f.path));
@@ -4586,11 +5324,12 @@ async function preflight(ctx) {
   return {
     info,
     snapshotSequence: snap.sequence,
-    repoEpoch: snap.repoEpoch ?? info.repoEpoch,
+    repoEpoch: snapRepoEpoch,
     remoteFiles,
     localPaths,
     commonCount,
-    e2eeEnabled: ctx.e2ee.enabled
+    e2eeEnabled: ctx.e2ee.enabled,
+    inheritedTrust
   };
 }
 async function ensureResolvedPre(ctx, pre) {
@@ -4605,10 +5344,29 @@ async function ensureResolvedPre(ctx, pre) {
   };
 }
 function completeBootstrap(ctx, pre, mode) {
+  const pending = ctx.store.state.pendingPairingTrust;
+  const v = pre.inheritedTrust;
+  if (pending) {
+    if (v?.kind === "rejected") throw new InheritedTrustRejectedError(v.reason, v.message);
+    if (v?.kind !== "verified" || v.receivedAt !== pending.receivedAt) {
+      throw new InheritedTrustRejectedError("unverified", "The trusted checkpoint inherited from the pairing package has not been verified: please reopen the setup wizard.");
+    }
+  }
   ctx.store.state.lastSequence = pre.snapshotSequence;
   ctx.store.completeBootstrap(mode, pre.info.vaultId, pre.snapshotSequence, pre.repoEpoch, pre.info.keyEpoch);
+  if (pending && v?.kind === "verified" && ctx.store.state.trustAnchor === null) {
+    adoptVerifiedInheritedTrust(ctx, v, ctx.store.state.deviceId, ctx.deviceSigningPublicKey?.() ?? "");
+  }
+  ctx.store.state.pendingPairingTrust = null;
+}
+async function discardInheritedTrust(ctx) {
+  if (!ctx.store.state.pendingPairingTrust) return;
+  ctx.store.state.pendingPairingTrust = null;
+  await ctx.store.save();
+  ctx.log("pairing: the user confirmed dropping the checkpoint inherited from the pairing package; this device joins with first trust");
 }
 async function bootstrapLocalInit(ctx, pre) {
+  assertInheritedTrust(ctx, pre);
   if (pre.remoteFiles.length === 0 && ctx.store.paths().length > 0) {
     ctx.log(`bootstrap: local-init found stale ledger (${ctx.store.paths().length} entries) against an empty remote \u2014 clearing`);
     ctx.store.clearSyncLedger();
@@ -4618,6 +5376,7 @@ async function bootstrapLocalInit(ctx, pre) {
   ctx.log(`bootstrap: local-init (local=${pre.localPaths.length})`);
 }
 async function bootstrapRemoteWins(ctx, pre, onProgress) {
+  assertInheritedTrust(ctx, pre);
   pre = await ensureResolvedPre(ctx, pre);
   const adapter = ctx.app.vault.adapter;
   const remoteSet = new Set(pre.remoteFiles.map((f) => f.path));
@@ -4708,6 +5467,7 @@ Delete it manually`);
   ctx.log(`bootstrap: remote-wins (remote=${pre.remoteFiles.length}, blocked=${blocked})`);
 }
 async function bootstrapMerge(ctx, pre, onProgress) {
+  assertInheritedTrust(ctx, pre);
   pre = await ensureResolvedPre(ctx, pre);
   const adapter = ctx.app.vault.adapter;
   const remoteSet = new Set(pre.remoteFiles.map((f) => f.path));
@@ -4778,7 +5538,12 @@ async function bootstrapMerge(ctx, pre, onProgress) {
           ctx.notify(`A stale copy of a deleted file was detected and will not be re-uploaded: ${path}`);
           continue;
         }
-        out = await uploadFromPlain(ctx, path, data, e.server.revision, stat.mtime);
+        const restored = await restoreObject(ctx, path, e.server);
+        if (restored === null) {
+          ctx.notify(`Cannot restore the deleted file (the server did not provide its object identity): ${path}`);
+          continue;
+        }
+        out = await uploadFromPlain(ctx, path, data, restored.revision, stat.mtime);
       } else {
         throw e;
       }
@@ -4812,26 +5577,29 @@ function isMarkdownLike(path) {
 }
 
 // src/bootstrap/bootstrap-modal.ts
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
 
 // src/crypto/e2ee-modals.ts
 var import_obsidian4 = require("obsidian");
 var UnlockModal = class extends import_obsidian4.Modal {
-  constructor(app, defaultTrust, onSubmit) {
+  constructor(app, keyNote, onSubmit) {
     super(app);
-    this.defaultTrust = defaultTrust;
+    this.keyNote = keyNote;
     this.onSubmit = onSubmit;
     this.busy = false;
+    this.cancelled = false;
+  }
+  onClose() {
+    this.cancelled = true;
+    this.contentEl.empty();
   }
   onOpen() {
-    this.titleEl.setText("Unlock End-to-End Encryption");
+    this.titleEl.setText("Unlock Vault");
     const { contentEl } = this;
-    contentEl.createDiv({ text: "Enter the E2EE password to unlock sync (the password is used in memory only and is never saved)." });
+    contentEl.createDiv({ text: "Enter this vault's password (end-to-end encryption) to unlock sync. The password is used in memory only and is never saved." });
     const input = contentEl.createEl("input", { type: "password", cls: "litesync-modal-input" });
-    const trustLabel = contentEl.createEl("label", { cls: "litesync-trust-label" });
-    const trustBox = trustLabel.createEl("input", { type: "checkbox" });
-    trustBox.checked = this.defaultTrust;
-    trustLabel.appendText("Trust this device (auto-unlock on later launches)");
+    input.setAttribute("autocomplete", "current-password");
+    contentEl.createDiv({ cls: "litesync-history-meta", text: this.keyNote });
     const errorEl = contentEl.createDiv({ cls: "litesync-history-meta" });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
     const btn = footer.createEl("button", { text: "Unlock", cls: "mod-cta" });
@@ -4841,7 +5609,8 @@ var UnlockModal = class extends import_obsidian4.Modal {
       btn.setText("Unlocking…");
       btn.disabled = true;
       try {
-        const err = await this.onSubmit(input.value, trustBox.checked);
+        const err = await this.onSubmit(input.value, () => this.cancelled);
+        if (this.cancelled) return;
         if (err === null) {
           this.close();
           return;
@@ -4855,15 +5624,18 @@ var UnlockModal = class extends import_obsidian4.Modal {
     };
     btn.onclick = () => void submit();
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") void submit();
+      if (e.key === "Enter") {
+        input.blur();
+        void submit();
+      }
     });
     window.setTimeout(() => input.focus(), 50);
   }
 };
 var EnableE2eeModal = class extends import_obsidian4.Modal {
-  constructor(app, defaultTrust, onEnable, copy) {
+  constructor(app, keyNote, onEnable, copy) {
     super(app);
-    this.defaultTrust = defaultTrust;
+    this.keyNote = keyNote;
     this.onEnable = onEnable;
     this.copy = copy;
     this.busy = false;
@@ -4877,19 +5649,18 @@ var EnableE2eeModal = class extends import_obsidian4.Modal {
     });
     const strong = warn.createEl("p");
     strong.createEl("strong", {
-      text: "⚠️ Once the password is lost, the data on the server can never be recovered; this version cannot disable E2EE or change the password."
+      text: "⚠️ The vault password is unrelated to your account password; once it is lost, the data on the server can never be recovered — resetting your account password will not bring it back."
     });
     warn.createEl("p", {
       text: this.copy?.note ?? "The migration re-encrypts and re-uploads every current file, then clears the server's plaintext history after verifying the ciphertext. Make sure no other device is syncing right now."
     });
-    contentEl.createDiv({ text: "Set E2EE password (at least 8 characters):" });
+    contentEl.createDiv({ text: "Set the vault password (at least 8 characters):" });
     const pw1 = contentEl.createEl("input", { type: "password", cls: "litesync-modal-input" });
+    pw1.setAttribute("autocomplete", "new-password");
     contentEl.createDiv({ text: "Enter it again to confirm:" });
     const pw2 = contentEl.createEl("input", { type: "password", cls: "litesync-modal-input" });
-    const trustLabel = contentEl.createEl("label", { cls: "litesync-trust-label" });
-    const trustBox = trustLabel.createEl("input", { type: "checkbox" });
-    trustBox.checked = this.defaultTrust;
-    trustLabel.appendText("Trust this device (auto-unlock on later launches)");
+    pw2.setAttribute("autocomplete", "new-password");
+    contentEl.createDiv({ cls: "litesync-history-meta", text: this.keyNote });
     const progressEl = contentEl.createDiv({ cls: "litesync-history-meta" });
     const errorEl = contentEl.createDiv({ cls: "litesync-history-meta" });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
@@ -4919,7 +5690,7 @@ var EnableE2eeModal = class extends import_obsidian4.Modal {
       btn.disabled = true;
       btn.setText("Migrating…");
       try {
-        const migrated = await this.onEnable(pw1.value, trustBox.checked, (p) => {
+        const migrated = await this.onEnable(pw1.value, (p) => {
           progressEl.setText(`Encrypting migration ${p.done}/${p.total}\uFF1A${p.current}`);
         });
         new import_obsidian4.Notice(this.copy?.success?.(migrated) ?? `E2EE enabled, migrated ${migrated} files from remote ✓`, 1e4);
@@ -4987,6 +5758,12 @@ var SyncGate = class {
     this.repoEpoch = null;
     /** 迁移进行中（元数据加密 / 信封升级 / E2EE 启用）：串行化并阻断其他写入 */
     this.migration = null;
+    /**
+     * 迁移锁的所有者（0.20.1 / 复审 PL-03）：只有持有者自己的执行许可可以豁免这把锁。
+     * 「用本地完整替换远端」作业冻结普通同步用的就是迁移锁——它的许可只豁免自己这一把，
+     * 别的迁移（路径加密、信封升级、启用 E2EE）照样挡住它。
+     */
+    this.migrationOwner = null;
     /** 不可自动恢复的完整性错误（如服务器换掉了 fileId）：需要人工处理 */
     this.integrity = null;
     /**
@@ -5025,25 +5802,38 @@ var SyncGate = class {
   clearIntegrityError() {
     this.integrity = null;
   }
-  beginMigration(what) {
+  beginMigration(what, owner) {
     this.migration = what;
+    this.migrationOwner = owner ?? null;
   }
   endMigration() {
     this.migration = null;
+    this.migrationOwner = null;
   }
-  /** 仅返回会话级阻断项；仓库/密钥状态由 {@link syncGateBlock} 合并判断。 */
-  sessionBlock() {
+  /** 当前迁移锁的所有者（未上锁或匿名锁为 null）。 */
+  get migrationLockOwner() {
+    return this.migrationOwner;
+  }
+  /**
+   * 仅返回会话级阻断项；仓库/密钥状态由 {@link syncGateBlock} 合并判断。
+   *
+   * opts（0.20.1 / PL-03，只给有所有权的执行许可用）：
+   * - exemptMigrationOwner：只豁免**由这个所有者持有**的迁移锁；
+   * - exemptUnbound：接入向导里（bootstrap 仍 pending）的作业还没有正式绑定，权威校验由作业自己的
+   *   /info 身份核对 + 连接上下文代次承担。完整性、协议、凭据、repoEpoch 一律不豁免。
+   */
+  sessionBlock(opts = {}) {
     if (this.integrity !== null) return { reason: "integrity-error", message: this.integrity };
     if (this.protocol !== null) return { reason: "protocol-mismatch", message: this.protocol };
     if (this.credential !== null) return { reason: "credential-rejected", message: this.credential };
     if (this.repoEpoch !== null) return { reason: "repo-epoch-mismatch", message: this.repoEpoch };
-    if (this.unbound !== null) {
+    if (this.unbound !== null && opts.exemptUnbound !== true) {
       return {
         reason: "unbound",
         message: `This device has not completed binding validation against the current server (${this.unbound}); run "Sync Now" once to complete the validation`
       };
     }
-    if (this.migration !== null) {
+    if (this.migration !== null && !(opts.exemptMigrationOwner !== void 0 && this.migrationOwner === opts.exemptMigrationOwner)) {
       return { reason: "migration-active", message: `Running ${this.migration}, please wait for it to finish before acting` };
     }
     return null;
@@ -5062,7 +5852,7 @@ function syncGateBlock(ctx) {
   const session = ctx.gate.sessionBlock();
   if (session !== null) return session;
   if (ctx.e2ee.needsUnlock) {
-    return { reason: "key-locked", message: "End-to-end encryption is locked — please unlock first (Unlock E2EE)" };
+    return { reason: "key-locked", message: "The vault is locked — please unlock it first (command \"Unlock Vault\")" };
   }
   return null;
 }
@@ -5082,7 +5872,7 @@ function requireSyncSafe(ctx, action) {
 }
 
 // src/crypto/migration.ts
-async function acquireVaultKey(ctx, password) {
+async function acquireVaultKey(ctx, password, context) {
   let doc = await ctx.client.getVaultKey();
   let vmk;
   if (doc) {
@@ -5096,21 +5886,21 @@ async function acquireVaultKey(ctx, password) {
     vmk = created.vmk;
     await ctx.client.putVaultKey(doc, false);
   }
-  ctx.e2ee.adopt(doc, vmk);
+  ctx.e2ee.adopt(doc, vmk, context);
   ctx.store.state.e2ee = doc;
   await ctx.store.save();
   return vmk;
 }
-async function finalizeVaultKeyEnabled(ctx, vmk) {
+async function finalizeVaultKeyEnabled(ctx, vmk, context) {
   const cur = await ctx.client.getVaultKeyWithFingerprint();
   if (!cur) throw new Error("The vault key document is missing — please re-enable it");
   if (!cur.doc.enabled) {
     const finalDoc = { ...cur.doc, enabled: true };
     await ctx.client.putVaultKey(finalDoc, true, cur.fingerprint);
-    ctx.e2ee.adopt(finalDoc, vmk);
+    ctx.e2ee.adopt(finalDoc, vmk, context);
     ctx.store.state.e2ee = finalDoc;
   } else {
-    ctx.e2ee.adopt(cur.doc, vmk);
+    ctx.e2ee.adopt(cur.doc, vmk, context);
     ctx.store.state.e2ee = cur.doc;
   }
   await ctx.store.save();
@@ -5118,19 +5908,20 @@ async function finalizeVaultKeyEnabled(ctx, vmk) {
 async function enableE2ee(ctx, password, fullSync, onProgress) {
   requireSyncSafe(ctx, "Enable End-to-End Encryption");
   if (password.length < 8) throw new Error("The password needs at least 8 characters");
-  const vmk = await acquireVaultKey(ctx, password);
+  const context = ctx.e2ee.contextGeneration;
+  const vmk = await acquireVaultKey(ctx, password, context);
   await fullSync();
   if (ctx.queue.size > 0 || ctx.store.conflictPaths().length > 0) {
     throw new Error("There is an unfinished sync or unresolved conflict — resolve it and re-enable");
   }
   ctx.gate.beginMigration("End-to-End Encryption Migration");
   try {
-    return await runE2eeMigration(ctx, vmk, onProgress);
+    return await runE2eeMigration(ctx, vmk, onProgress, context);
   } finally {
     ctx.gate.endMigration();
   }
 }
-async function runE2eeMigration(ctx, vmk, onProgress) {
+async function runE2eeMigration(ctx, vmk, onProgress, context) {
   const info = await ctx.client.info();
   const serverState = info.encryptionState ?? "plaintext";
   let done = 0;
@@ -5153,7 +5944,7 @@ async function runE2eeMigration(ctx, vmk, onProgress) {
     await ctx.store.save();
     await ctx.client.e2eeTransition("complete");
   }
-  await finalizeVaultKeyEnabled(ctx, vmk);
+  await finalizeVaultKeyEnabled(ctx, vmk, context);
   ctx.log(`e2ee: migration complete, ${done} files encrypted`);
   return done;
 }
@@ -5164,7 +5955,8 @@ async function enableE2eeOnEmptyRemote(ctx, password) {
   if ((info.latestSequence ?? 0) > 0 || (info.encryptionState ?? "plaintext") !== "plaintext") {
     throw new Error("The remote vault is no longer uninitialized — use the setup wizard instead");
   }
-  const vmk = await acquireVaultKey(ctx, password);
+  const context = ctx.e2ee.contextGeneration;
+  const vmk = await acquireVaultKey(ctx, password, context);
   const state = await ctx.client.e2eeTransition("begin");
   ctx.store.state.bootstrap.keyEpoch = requireKeyEpoch(state.keyEpoch, "e2ee/begin.keyEpoch");
   if (!ctx.store.state.bootstrap.remoteVaultId && info.vaultId) {
@@ -5172,7 +5964,7 @@ async function enableE2eeOnEmptyRemote(ctx, password) {
   }
   await ctx.store.save();
   await ctx.client.e2eeTransition("complete");
-  await finalizeVaultKeyEnabled(ctx, vmk);
+  await finalizeVaultKeyEnabled(ctx, vmk, context);
   ctx.log("e2ee: enabled on empty remote (no migration needed)");
 }
 async function migratePath(ctx, vmk, path, binding) {
@@ -5475,6 +6267,1129 @@ async function runEnvelopeUpgrade(ctx, vmk, binding, onProgress) {
   return { upgraded, skipped, total: files.length };
 }
 
+// src/bootstrap/replace-remote-modal.ts
+var import_obsidian6 = require("obsidian");
+
+// src/bootstrap/replace-remote.ts
+function orderRank(it, deleteKeys) {
+  const freesName = deleteKeys.has(platformCollisionKey(it.path));
+  switch (it.action) {
+    case "update":
+      return 0;
+    case "restore":
+      return freesName ? 4 : 1;
+    case "create":
+      return freesName ? 4 : 2;
+    case "delete":
+      return 3;
+    case "keep":
+      return 5;
+  }
+}
+function sortItems(items) {
+  const deleteKeys = new Set(items.filter((i) => i.action === "delete").map((i) => platformCollisionKey(i.path)));
+  items.sort((a, b) => orderRank(a, deleteKeys) - orderRank(b, deleteKeys) || a.path.localeCompare(b.path));
+}
+var ReplaceJobError = class extends Error {
+  constructor(message, code, blockReason) {
+    super(message);
+    this.code = code;
+    this.blockReason = blockReason;
+    this.name = "ReplaceJobError";
+  }
+};
+var REPLACE_LOCK_OWNER = "replace-remote-job";
+function replaceBlock(ctx, job, permit) {
+  if (ctx.store.corrupted) {
+    return {
+      reason: "state-corrupted",
+      message: "The local sync state file is corrupt (neither state-a/state-b.json can be read), so all writes have stopped. Restore the state file from a backup or rejoin"
+    };
+  }
+  if (job.bootstrapContext) {
+    if (ctx.store.bootstrapReady) {
+      return {
+        reason: "bootstrap-changed",
+        message: "This job was generated in the setup wizard, and this device has completed joining since then: the job no longer applies — please preview again"
+      };
+    }
+  } else if (!ctx.store.bootstrapReady) {
+    return { reason: "bootstrap-pending", message: "This device has not finished joining, so this job cannot run" };
+  }
+  const session = ctx.gate.sessionBlock({ exemptMigrationOwner: REPLACE_LOCK_OWNER, exemptUnbound: job.bootstrapContext });
+  if (session !== null) return session;
+  if (ctx.e2ee.needsUnlock) return { reason: "key-locked", message: "The vault is locked: unlock it first, then continue this job" };
+  if (permit !== void 0) {
+    if (permit.contextGeneration !== ctx.e2ee.contextGeneration) {
+      return {
+        reason: "context-changed",
+        message: "The server, credential or target vault changed after the job started: stopped, and none of the later entries were written"
+      };
+    }
+    if (ctx.e2ee.enabled && permit.keyGeneration !== ctx.e2ee.generation) {
+      return {
+        reason: "key-session-changed",
+        message: "The vault was locked or unlocked again after the job started: stopped, and none of the later entries were written. Continue once you have checked"
+      };
+    }
+  }
+  return null;
+}
+function blockedError(block) {
+  return new ReplaceJobError(`\u5DF2\u505C\u6B62\uFF0C\u6CA1\u6709\u5199\u5165\uFF1A${block.message}`, "blocked", block.reason);
+}
+function openReplacePermit(ctx, job) {
+  const block = replaceBlock(ctx, job);
+  if (block !== null) throw blockedError(block);
+  return { jobId: job.jobId, contextGeneration: ctx.e2ee.contextGeneration, keyGeneration: ctx.e2ee.generation };
+}
+function requirePermit(ctx, job, permit) {
+  const block = permit.jobId === job.jobId ? replaceBlock(ctx, job, permit) : { reason: "context-changed", message: "The execution permit does not belong to this job" };
+  if (block === null) return;
+  job.lastBlock = { reason: block.reason, message: block.message, at: Date.now() };
+  throw blockedError(block);
+}
+function recoveryDir(ctx, jobId) {
+  return `${ctx.pluginDir()}/replace-recovery/${jobId}`;
+}
+async function ensureDir(ctx, dir) {
+  await ensureParentFolder(ctx.app.vault.adapter, `${dir}/.keep`);
+}
+async function writeRecoveryFile(ctx, path, data) {
+  const root = `${ctx.pluginDir()}/replace-recovery/`;
+  if (!path.startsWith(root) || path.includes("..")) throw new Error(`\u6062\u590D\u70B9\u8DEF\u5F84\u8D8A\u754C\uFF1A${path}`);
+  await ctx.app.vault.adapter.writeBinary(path, data);
+}
+function serverPseudonymOf2(f) {
+  return f.metaEnc && f.fileId ? f.fileId : void 0;
+}
+function emptyCounts() {
+  return { create: 0, update: 0, delete: 0, keep: 0, outOfScope: 0 };
+}
+function countItems(items, outOfScope) {
+  const c = emptyCounts();
+  c.outOfScope = outOfScope;
+  for (const it of items) {
+    if (it.action === "create") c.create++;
+    else if (it.action === "update") c.update++;
+    else if (it.action === "delete") c.delete++;
+    else if (it.action === "keep") c.keep++;
+    else if (it.action === "restore") c.create++;
+  }
+  return c;
+}
+async function persistJob(ctx, job) {
+  ctx.store.state.replaceJob = job;
+  await ctx.store.save();
+}
+function jobIdNow() {
+  return newOperationId().slice(0, 16);
+}
+async function planReplaceRemote(ctx, opts) {
+  if (ctx.e2ee.needsUnlock) throw new E2eeLockedError();
+  const block = replaceBlock(ctx, { bootstrapContext: opts.bootstrapContext });
+  if (block !== null) throw new ReplaceJobError(`\u65E0\u6CD5\u751F\u6210\u9884\u89C8\uFF1A${block.message}`, "blocked", block.reason);
+  if (ctx.store.conflictPaths().length > 0) {
+    throw new ReplaceJobError("There are unresolved sync conflicts: resolve them before generating the replace preview.", "conflicts-pending");
+  }
+  const info = await ctx.client.info();
+  const snap = await ctx.client.snapshot();
+  let files = snap.files;
+  if (files.some((f) => f.metaEnc)) files = await resolveSnapshotPaths(ctx, files);
+  const inScope = files.filter((f) => !ctx.ignores(f.path));
+  const outOfScope = files.length - inScope.length;
+  if (inScope.length === 0) {
+    throw new ReplaceJobError(
+      "The remote vault is empty within the sync scope: use the setup wizard's \"Initialize Empty Vault from Local\" — advanced recovery is not needed.",
+      "remote-empty"
+    );
+  }
+  const adapter = ctx.app.vault.adapter;
+  const remoteSet = new Set(inScope.map((f) => f.path));
+  const localPaths = [];
+  for (const file of ctx.app.vault.getFiles()) {
+    if (!ctx.ignores(file.path)) localPaths.push(file.path);
+  }
+  const localSet = new Set(localPaths);
+  const total = inScope.length + localPaths.filter((p) => !remoteSet.has(p)).length;
+  let done = 0;
+  const items = [];
+  for (const f of inScope) {
+    opts.onProgress?.({ phase: "plan", done: ++done, total, current: f.path });
+    const sp = serverPseudonymOf2(f);
+    const base = {
+      path: f.path,
+      fileId: f.fileId,
+      serverPath: sp,
+      expectedRevision: f.revision,
+      remoteHash: f.hash,
+      operationId: newOperationId(),
+      source: "local",
+      status: "pending"
+    };
+    if (!localSet.has(f.path)) {
+      items.push({ ...base, action: "delete", remoteGeneration: f.contentGeneration, remoteMetaGeneration: f.metaGeneration });
+      continue;
+    }
+    const localHash = await sha256Hex(await adapter.readBinary(f.path));
+    const tracked = ctx.store.get(f.path);
+    let remotePlainHash;
+    let generation;
+    let metaGeneration;
+    if (tracked && tracked.serverHash === f.hash && tracked.revision === f.revision) {
+      remotePlainHash = tracked.hash;
+      generation = tracked.generation;
+      metaGeneration = tracked.metaGeneration ?? f.metaGeneration;
+    } else {
+      const dl = await downloadPlain(ctx, f.path, sp);
+      remotePlainHash = dl.plainHash;
+      generation = dl.generation;
+      metaGeneration = f.metaGeneration ?? dl.metaGeneration;
+    }
+    items.push({
+      ...base,
+      action: localHash === remotePlainHash ? "keep" : "update",
+      localHash,
+      remoteGeneration: generation,
+      remoteMetaGeneration: metaGeneration
+    });
+  }
+  for (const path of localPaths) {
+    if (remoteSet.has(path)) continue;
+    opts.onProgress?.({ phase: "plan", done: ++done, total, current: path });
+    const localHash = await sha256Hex(await adapter.readBinary(path));
+    items.push({
+      path,
+      action: "create",
+      // E2EE 下新对象的身份必须在加密前确定，而且要**跨重试不变**：在计划里固定，
+      // 断网重试用同一个 fileId + operationId，服务端返回首次结果。
+      // 这只是「预留」：远端还没有这个对象，执行时按建档请求发（meta 模式带 LSM1），
+      // 本地 FileState 等服务器确认之后才写（PL-02）
+      fileId: ctx.e2ee.enabled ? newFileId() : void 0,
+      expectedRevision: 0,
+      localHash,
+      operationId: newOperationId(),
+      source: "local",
+      status: "pending"
+    });
+  }
+  sortItems(items);
+  return {
+    jobId: jobIdNow(),
+    kind: "local-replace-remote",
+    vaultIdentity: info.vaultId ?? "",
+    vaultChoice: opts.vaultChoice,
+    vaultName: opts.vaultName,
+    repoEpoch: snap.repoEpoch ?? info.repoEpoch ?? "",
+    plannedHeadSequence: snap.sequence,
+    createdAt: opts.now ?? Date.now(),
+    state: "planned",
+    bootstrapContext: opts.bootstrapContext,
+    items,
+    counts: countItems(items, outOfScope),
+    snapshotBytes: 0,
+    snapshotComplete: false,
+    ownSequences: []
+  };
+}
+function confirmPhrase(job) {
+  return job.vaultName.trim() || "Confirm Replace";
+}
+function confirmReplaceJob(job, typed, now) {
+  if (job.state !== "planned") return { ok: false, reason: "The job state does not allow confirmation" };
+  if (typed.trim() !== confirmPhrase(job)) return { ok: false, reason: `\u8BF7\u539F\u6837\u8F93\u5165\u300C${confirmPhrase(job)}\u300D` };
+  job.state = "confirmed";
+  job.confirmedAt = now;
+  return { ok: true };
+}
+function confirmReplaceJobChecked(ctx, job, typed, now) {
+  const block = replaceBlock(ctx, job);
+  if (block !== null) return { ok: false, reason: `\u65E0\u6CD5\u786E\u8BA4\uFF1A${block.message}` };
+  return confirmReplaceJob(job, typed, now);
+}
+async function saveRecoveryPoint(ctx, job, onProgress, permit) {
+  if (job.kind === "reverse") {
+    job.snapshotComplete = true;
+    await persistJob(ctx, job);
+    return;
+  }
+  if (job.state !== "confirmed" && job.state !== "interrupted") {
+    throw new ReplaceJobError("Only a confirmed job can save a restore point", "invalid-state");
+  }
+  const p = permit ?? openReplacePermit(ctx, job);
+  requirePermit(ctx, job, p);
+  const adapter = ctx.app.vault.adapter;
+  const dir = recoveryDir(ctx, job.jobId);
+  await ensureDir(ctx, dir);
+  const targets = job.items.filter((it) => it.action === "update" || it.action === "delete");
+  let done = 0;
+  let bytes = 0;
+  for (const it of targets) {
+    onProgress?.({ phase: "snapshot", done: ++done, total: targets.length, current: it.path });
+    if (it.snapshotFile && it.snapshotHash && await adapter.exists(`${dir}/${it.snapshotFile}`)) {
+      const existing = await adapter.readBinary(`${dir}/${it.snapshotFile}`);
+      if (await sha256Hex(existing) === it.snapshotHash) {
+        bytes += existing.byteLength;
+        continue;
+      }
+    }
+    const dl = await ctx.client.download(it.serverPath ?? it.path);
+    if (dl.revision !== it.expectedRevision || it.remoteHash && dl.hash !== it.remoteHash) {
+      throw new ReplaceJobError(`\u4FDD\u5B58\u6062\u590D\u70B9\u65F6\u53D1\u73B0\u8FDC\u7AEF\u5DF2\u53D8\u5316\uFF08${it.path}\uFF09\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8`, "snapshot-failed");
+    }
+    const hash = await sha256Hex(dl.data);
+    if (dl.hash && hash !== dl.hash) {
+      throw new ReplaceJobError(`\u4FDD\u5B58\u6062\u590D\u70B9\u65F6\u5185\u5BB9\u6821\u9A8C\u5931\u8D25\uFF08${it.path}\uFF09`, "snapshot-failed");
+    }
+    let decoded;
+    try {
+      decoded = await decodeSnapshot(ctx, it.path, { ...dl, fileId: dl.fileId ?? it.fileId });
+    } catch (e) {
+      throw new ReplaceJobError(
+        `\u6062\u590D\u70B9\u65E0\u6CD5\u89E3\u5BC6\u6821\u9A8C\uFF08${it.path}\uFF09\uFF1A${e instanceof Error ? e.message : String(e)}`,
+        "snapshot-failed"
+      );
+    }
+    const name = `${String(job.items.indexOf(it)).padStart(6, "0")}.bin`;
+    await writeRecoveryFile(ctx, `${dir}/${name}`, dl.data);
+    const back = await adapter.readBinary(`${dir}/${name}`);
+    if (await sha256Hex(back) !== hash) {
+      throw new ReplaceJobError(`\u6062\u590D\u70B9\u5199\u5165\u6821\u9A8C\u5931\u8D25\uFF08${it.path}\uFF09`, "snapshot-failed");
+    }
+    it.snapshotFile = name;
+    it.snapshotHash = hash;
+    it.snapshotGeneration = decoded.generation;
+    bytes += dl.data.byteLength;
+    await persistJob(ctx, job);
+  }
+  const manifest = {
+    jobId: job.jobId,
+    vaultIdentity: job.vaultIdentity,
+    repoEpoch: job.repoEpoch,
+    plannedHeadSequence: job.plannedHeadSequence,
+    createdAt: job.createdAt,
+    note: "The original bytes of the remote objects before \"Replace Remote with Local\" runs (ciphertext in an E2EE vault). The reverse job restores from these.",
+    items: targets.map((it) => ({
+      path: it.path,
+      fileId: it.fileId,
+      action: it.action,
+      revision: it.expectedRevision,
+      hash: it.snapshotHash,
+      generation: it.snapshotGeneration,
+      file: it.snapshotFile
+    }))
+  };
+  await adapter.write(`${dir}/manifest.json`, JSON.stringify(manifest, null, 2));
+  job.snapshotBytes = bytes;
+  job.snapshotComplete = true;
+  await persistJob(ctx, job);
+}
+function markStale(job, it, reason) {
+  it.status = "stale";
+  it.error = reason;
+  job.state = "paused_stale";
+  job.staleReason = `${it.path}\uFF1A${reason}`;
+}
+async function snapshotDecoded(ctx, job, it) {
+  const parent = job.parentJobId ?? job.jobId;
+  const raw = await ctx.app.vault.adapter.readBinary(`${recoveryDir(ctx, parent)}/${it.snapshotFile}`);
+  if (it.snapshotHash && await sha256Hex(raw) !== it.snapshotHash) {
+    throw new ReplaceJobError(`\u6062\u590D\u70B9\u6587\u4EF6\u5DF2\u635F\u574F\uFF08${it.path}\uFF09`, "snapshot-failed");
+  }
+  const dl = await decodeSnapshot(ctx, it.path, {
+    data: raw,
+    revision: it.expectedRevision,
+    hash: it.snapshotHash ?? "",
+    size: raw.byteLength,
+    mtime: 0,
+    fileId: it.fileId
+  });
+  return { plain: dl.plain, generation: dl.generation };
+}
+async function backupLocal(ctx, job, it) {
+  const adapter = ctx.app.vault.adapter;
+  const stat = await adapter.stat(it.path);
+  if (!stat || stat.type !== "file") return null;
+  const data = await adapter.readBinary(it.path);
+  const dir = `${recoveryDir(ctx, job.jobId)}/local-before-reverse`;
+  await ensureDir(ctx, dir);
+  await writeRecoveryFile(ctx, `${dir}/${String(job.items.indexOf(it)).padStart(6, "0")}.bin`, data);
+  return sha256Hex(data);
+}
+async function localPrecondition(ctx, it) {
+  if (it.source !== "local") return null;
+  const adapter = ctx.app.vault.adapter;
+  if (it.action === "delete") {
+    const present = ctx.app.vault.getFiles().some((f) => f.path === it.path);
+    return present ? "This file was not in the local vault at preview time and now exists locally (created, restored or renamed)" : null;
+  }
+  const stat = await adapter.stat(it.path);
+  if (!stat || stat.type !== "file") return "The local file was deleted (or renamed) after the preview";
+  if (it.localHash === void 0) return null;
+  const hash = await sha256Hex(await adapter.readBinary(it.path));
+  if (hash === it.localHash) return null;
+  return it.action === "keep" ? "The local file changed again after the preview (it matched the remote at preview time)" : "The local file changed again after the preview";
+}
+function isOwnChange(job, c) {
+  if (job.ownSequences.includes(c.sequence)) return true;
+  return job.items.some((it) => {
+    const sameObject = it.fileId !== void 0 && it.fileId === c.fileId || (it.serverPath ?? it.path) === c.path;
+    if (!sameObject) return false;
+    if (it.restore?.phase === "restored" && it.restore.revision === c.revision) return true;
+    return it.status === "done" && it.resultRevision === c.revision;
+  });
+}
+async function runReplaceJob(ctx, job, onProgress, permit) {
+  if (job.state !== "confirmed" && job.state !== "interrupted" && job.state !== "running") {
+    throw new ReplaceJobError("The job state does not allow execution", "invalid-state");
+  }
+  if (!job.snapshotComplete) throw new ReplaceJobError("The restore point is not saved yet, so it cannot run", "snapshot-failed");
+  if (ctx.e2ee.needsUnlock) throw new E2eeLockedError();
+  let p;
+  try {
+    p = permit ?? openReplacePermit(ctx, job);
+    requirePermit(ctx, job, p);
+  } catch (e) {
+    if (e instanceof ReplaceJobError && e.code === "blocked") {
+      job.lastBlock = { reason: e.blockReason ?? "blocked", message: e.message, at: Date.now() };
+      await persistJob(ctx, job);
+    }
+    throw e;
+  }
+  const info = await ctx.client.info();
+  if ((info.vaultId ?? "") !== job.vaultIdentity || (info.repoEpoch ?? "") !== job.repoEpoch) {
+    job.state = "paused_stale";
+    job.staleReason = "The target vault or its epoch (repoEpoch) has changed: the job no longer applies — please preview again";
+    await persistJob(ctx, job);
+    return { state: job.state, done: 0, stale: 0, reason: job.staleReason };
+  }
+  if (job.bootstrapContext && job.vaultIdentity !== "" && ctx.store.state.ledgerVaultId === void 0) {
+    ctx.store.state.ledgerVaultId = job.vaultIdentity;
+    await ctx.store.save();
+  }
+  const pending = job.items.filter((it) => it.status === "pending");
+  for (const it of pending) {
+    const why = await localPrecondition(ctx, it);
+    if (why !== null) {
+      const restored = it.restore?.phase === "restored" ? "(the remote has restored the version from before the deletion; a new preview will overwrite it with the local content)" : "";
+      markStale(job, it, why + restored);
+      await persistJob(ctx, job);
+      return summarize(job);
+    }
+  }
+  job.state = "running";
+  await persistJob(ctx, job);
+  let n = 0;
+  for (const it of pending) {
+    onProgress?.({ phase: "run", done: ++n, total: pending.length, current: it.path });
+    try {
+      const outcome = await runItem(ctx, job, it, p);
+      if (outcome === "stale") {
+        await persistJob(ctx, job);
+        return summarize(job);
+      }
+    } catch (e) {
+      job.state = "interrupted";
+      it.error = e instanceof Error ? e.message.slice(0, 200) : "error";
+      await persistJob(ctx, job);
+      throw e;
+    }
+    await persistJob(ctx, job);
+  }
+  onProgress?.({ phase: "verify", done: 0, total: 1, current: "" });
+  let since = job.plannedHeadSequence;
+  let foreign = 0;
+  for (; ; ) {
+    const res = await ctx.client.changes(since, 500);
+    if (res.resyncRequired) {
+      job.state = "paused_stale";
+      job.staleReason = "The server has trimmed its change log, so it cannot confirm that no other writes happened during the job: please preview again and check";
+      await persistJob(ctx, job);
+      return summarize(job);
+    }
+    for (const c of res.changes) {
+      if (!isOwnChange(job, c)) foreign++;
+      since = Math.max(since, c.sequence);
+    }
+    if (!res.hasMore || res.changes.length === 0) break;
+  }
+  if (foreign > 0) {
+    job.state = "paused_stale";
+    job.staleReason = `\u9884\u89C8\u4E4B\u540E\u8FDC\u7AEF\u6709 ${foreign} \u6761\u4E0D\u662F\u672C\u4F5C\u4E1A\u5199\u5165\u7684\u53D8\u66F4\uFF08\u5176\u4ED6\u8BBE\u5907\u6216\u7F51\u9875\uFF09\uFF1A\u8BF7\u91CD\u65B0\u9884\u89C8\uFF0C\u786E\u8BA4\u540E\u518D\u7EE7\u7EED`;
+    await persistJob(ctx, job);
+    return summarize(job);
+  }
+  job.state = "completed";
+  job.completedAt = Date.now();
+  job.lastBlock = void 0;
+  await persistJob(ctx, job);
+  return summarize(job);
+}
+function summarize(job) {
+  return {
+    state: job.state,
+    done: job.items.filter((it) => it.status === "done").length,
+    stale: job.items.filter((it) => it.status === "stale").length,
+    reason: job.staleReason
+  };
+}
+async function runItem(ctx, job, it, permit) {
+  switch (it.action) {
+    case "keep":
+      return runKeep(ctx, job, it);
+    case "delete":
+      return runDelete(ctx, job, it, permit);
+    case "update":
+    case "create":
+    case "restore":
+      return runUpsert(ctx, job, it, permit);
+  }
+}
+async function runKeep(ctx, job, it) {
+  const why = await localPrecondition(ctx, it);
+  if (why !== null) {
+    markStale(job, it, why);
+    return "stale";
+  }
+  const tracked = ctx.store.get(it.path);
+  if (tracked?.fileId !== void 0 && it.fileId !== void 0 && tracked.fileId !== it.fileId) {
+    markStale(job, it, "The object identity in the local record does not match the preview");
+    return "stale";
+  }
+  if (!tracked) {
+    const stat = await ctx.app.vault.adapter.stat(it.path);
+    ctx.store.applyRemoteIdentity(it.path, {
+      fileId: it.fileId,
+      generation: it.remoteGeneration,
+      metaGeneration: it.remoteMetaGeneration,
+      serverPseudonym: it.serverPath
+    });
+    ctx.store.patchContentState(it.path, {
+      hash: it.localHash ?? "",
+      serverHash: it.remoteHash ?? "",
+      revision: it.expectedRevision,
+      mtime: stat?.mtime ?? 0,
+      size: stat?.size ?? 0
+    });
+  }
+  it.status = "done";
+  it.resultRevision = it.expectedRevision;
+  return "done";
+}
+async function runDelete(ctx, job, it, permit) {
+  if (it.source === "local") {
+    const why = await localPrecondition(ctx, it);
+    if (why !== null) {
+      markStale(job, it, why);
+      return "stale";
+    }
+  } else {
+    await backupLocal(ctx, job, it);
+  }
+  requirePermit(ctx, job, permit);
+  try {
+    const r = await ctx.client.remove(it.serverPath ?? it.path, it.expectedRevision);
+    it.resultRevision = r.revision;
+    if (r.sequence > 0) job.ownSequences.push(r.sequence);
+  } catch (e) {
+    if (e instanceof ConflictError && e.server.deleted) {
+      it.resultRevision = e.server.revision;
+    } else if (e instanceof NotFoundError) {
+      it.resultRevision = it.expectedRevision;
+    } else if (e instanceof ConflictError) {
+      markStale(job, it, "The remote was modified by another device after the preview");
+      return "stale";
+    } else {
+      throw e;
+    }
+  }
+  it.status = "done";
+  if (it.source !== "snapshot") ctx.store.markDeleted(it.path);
+  return "done";
+}
+function newRestoreStep(it, fileId, expectedTombstoneRevision, contentGeneration, metaGeneration, priorHash) {
+  return {
+    operationId: `${it.operationId}-r`,
+    fileId,
+    expectedTombstoneRevision,
+    contentGeneration,
+    metaGeneration,
+    phase: "requested",
+    ...priorHash ? { priorHash } : {}
+  };
+}
+async function performRestore(ctx, job, it, permit) {
+  const step = it.restore;
+  requirePermit(ctx, job, permit);
+  await evalFailpoint(FP.replaceBeforeRestore);
+  let res;
+  try {
+    res = await requestRestore(ctx, {
+      path: it.path,
+      fileId: step.fileId,
+      expectedTombstoneRevision: step.expectedTombstoneRevision,
+      contentGeneration: step.contentGeneration,
+      metaGeneration: step.metaGeneration,
+      operationId: step.operationId
+    });
+  } catch (e) {
+    if (e instanceof ApiError && [404, 409, 410, 412, 422].includes(e.status)) {
+      markStale(
+        job,
+        it,
+        e.is("TOMBSTONE_PURGED") ? "The deletion record on the server has been cleaned up, so it cannot be restored under its original identity" : "The remote deletion record changed after the preview (restored, rewritten or the name taken)"
+      );
+      return "stale";
+    }
+    throw e;
+  }
+  if (res.fileId !== step.fileId) {
+    markStale(job, it, "The object identity restored by the server does not match the request — stopped");
+    return "stale";
+  }
+  let metaGeneration = step.metaGeneration;
+  if (metaEncrypted(ctx) && res.metaGeneration !== void 0 && res.metaGeneration !== step.metaGeneration) {
+    requirePermit(ctx, job, permit);
+    const aligned = await alignRestoredMeta(ctx, {
+      path: it.path,
+      fileId: step.fileId,
+      pseudonym: res.path,
+      serverMetaGeneration: res.metaGeneration,
+      operationId: `${step.operationId}-m`
+    });
+    metaGeneration = aligned.metaGeneration;
+    if (aligned.sequence > 0 && !job.ownSequences.includes(aligned.sequence)) job.ownSequences.push(aligned.sequence);
+  }
+  if (!(res.sequence > 0) && step.priorHash) {
+    const head = await ctx.client.download(it.serverPath ?? (metaEncrypted(ctx) ? step.fileId : it.path));
+    if (head.hash !== step.priorHash || head.revision !== res.revision) {
+      markStale(job, it, "The object was changed by another write after the restore");
+      return "stale";
+    }
+  }
+  await evalFailpoint(FP.replaceBeforeRestorePersist);
+  step.phase = "restored";
+  step.revision = res.revision;
+  step.sequence = res.sequence;
+  step.metaGeneration = metaGeneration;
+  step.serverMetaGeneration = metaEncrypted(ctx) ? metaGeneration : res.metaGeneration;
+  if (res.sequence > 0 && !job.ownSequences.includes(res.sequence)) job.ownSequences.push(res.sequence);
+  await persistJob(ctx, job);
+  return "ok";
+}
+function uploadIdentity(it, tracked) {
+  if (it.restore?.phase === "restored") {
+    return {
+      fileId: it.restore.fileId,
+      remote: "established",
+      generation: it.restore.contentGeneration,
+      metaGeneration: it.restore.metaGeneration
+    };
+  }
+  if (it.fileId === void 0) return void 0;
+  if (it.action === "update") {
+    const trackedGen = tracked?.fileId === it.fileId ? tracked.generation : void 0;
+    return {
+      fileId: it.fileId,
+      remote: "established",
+      generation: Math.max(trackedGen ?? 0, it.remoteGeneration ?? 0),
+      metaGeneration: it.remoteMetaGeneration ?? (tracked?.fileId === it.fileId ? tracked.metaGeneration : void 0)
+    };
+  }
+  return { fileId: it.fileId, remote: "reserved" };
+}
+async function runUpsert(ctx, job, it, permit) {
+  const adapter = ctx.app.vault.adapter;
+  let data;
+  let mtime = Date.now();
+  let contentGeneration;
+  if (it.source === "local") {
+    const stat = await adapter.stat(it.path);
+    if (!stat || stat.type !== "file") {
+      markStale(job, it, "The local file was deleted (or renamed) after the preview");
+      return "stale";
+    }
+    data = await adapter.readBinary(it.path);
+    if (await sha256Hex(data) !== it.localHash) {
+      markStale(job, it, "The local file changed again after the preview");
+      return "stale";
+    }
+    mtime = stat.mtime;
+  } else {
+    const snap = await snapshotDecoded(ctx, job, it);
+    data = snap.plain;
+    contentGeneration = snap.generation;
+    await backupLocal(ctx, job, it);
+  }
+  const reverse = it.source === "snapshot";
+  const tracked = ctx.store.get(it.path);
+  if (!reverse && it.action === "update" && tracked?.fileId !== void 0 && it.fileId !== void 0 && tracked.fileId !== it.fileId) {
+    markStale(job, it, "The object identity in the local record does not match the preview — please preview again");
+    return "stale";
+  }
+  let tombstoneRevision = it.expectedRevision;
+  if (it.restore === void 0 && it.tombstoneOf !== void 0) {
+    const src = job.items.find((x) => x.operationId === it.tombstoneOf);
+    if (src === void 0 || src.status !== "done" || src.resultRevision === void 0) {
+      markStale(job, it, "The object to restore has not been deleted again by this job, so it cannot be recreated under its original name");
+      return "stale";
+    }
+    tombstoneRevision = src.resultRevision;
+  }
+  if (it.restore === void 0 && it.action === "restore" && it.fileId !== void 0 && tombstoneRevision > 0) {
+    const facts = await tombstoneFacts(ctx, it.fileId);
+    const floor = Math.max(contentGeneration ?? 0, it.snapshotGeneration ?? 0, it.remoteGeneration ?? 0, facts?.contentGeneration ?? 0);
+    const metaGen = facts?.metaGeneration ?? it.remoteMetaGeneration ?? 0;
+    it.restore = newRestoreStep(it, it.fileId, tombstoneRevision, floor + 1, metaGen + 1, it.tombstoneOf ? void 0 : it.snapshotHash);
+    await persistJob(ctx, job);
+  }
+  let out;
+  let base = it.expectedRevision;
+  for (let round = 0; out === void 0; round++) {
+    if (round > 2) throw new Error(`\u5185\u90E8\u9519\u8BEF\uFF1A${it.path} \u7684\u6062\u590D\u4E0E\u4E0A\u4F20\u6CA1\u6709\u6536\u655B`);
+    if (it.restore !== void 0 && it.restore.phase === "requested") {
+      const r = await performRestore(ctx, job, it, permit);
+      if (r === "stale") return "stale";
+    }
+    requirePermit(ctx, job, permit);
+    base = it.restore?.phase === "restored" ? it.restore.revision ?? it.expectedRevision : it.expectedRevision;
+    try {
+      out = await uploadFromPlain(ctx, it.path, data, base, mtime, "upsert", {
+        operationId: it.operationId,
+        generationFloor: it.restore?.phase === "restored" ? it.restore.contentGeneration : it.remoteGeneration,
+        identity: uploadIdentity(it, tracked)
+      });
+    } catch (e) {
+      if (e instanceof ConflictError && e.server.deleted && it.restore === void 0) {
+        const allowed = it.action === "create" || it.action === "restore" && (it.expectedRevision === 0 || e.server.revision === it.expectedRevision);
+        if (!allowed) {
+          markStale(job, it, "The remote was deleted after the preview");
+          return "stale";
+        }
+        if (!e.server.fileId) {
+          markStale(job, it, "The server did not provide the identity of the deleted object, so it cannot be restored");
+          return "stale";
+        }
+        const facts = await tombstoneFacts(ctx, e.server.fileId);
+        const floor = Math.max(
+          e.server.contentGeneration ?? 0,
+          contentGeneration ?? 0,
+          it.remoteGeneration ?? 0,
+          facts?.contentGeneration ?? 0
+        );
+        const metaGen = facts?.metaGeneration ?? (it.fileId === e.server.fileId ? it.remoteMetaGeneration : void 0) ?? 0;
+        it.restore = newRestoreStep(it, e.server.fileId, e.server.revision, floor + 1, metaGen + 1, e.server.priorHash);
+        it.fileId = e.server.fileId;
+        if (metaEncrypted(ctx)) it.serverPath = e.server.fileId;
+        await persistJob(ctx, job);
+        continue;
+      }
+      if (e instanceof ConflictError) {
+        markStale(job, it, e.server.deleted ? "The remote was deleted after the preview" : "The remote was modified by another device after the preview");
+        return "stale";
+      }
+      if (e instanceof ApiError && e.is("CANONICAL_COLLISION")) {
+        markStale(job, it, "It has the same name as a remote file that differs only in case or Unicode form");
+        return "stale";
+      }
+      throw e;
+    }
+  }
+  await evalFailpoint(FP.replaceAfterUpload);
+  if (out.revision > base && !job.ownSequences.includes(out.sequence)) job.ownSequences.push(out.sequence);
+  it.fileId = out.fileId ?? it.fileId;
+  if (out.serverPseudonym) it.serverPath = out.serverPseudonym;
+  it.resultRevision = out.revision;
+  it.resultGeneration = Math.max(out.generation ?? 0, it.restore?.contentGeneration ?? 0) || void 0;
+  it.resultMetaGeneration = out.metaGeneration;
+  it.status = "done";
+  if (reverse) {
+    return "done";
+  }
+  ctx.store.applyRemoteIdentity(it.path, {
+    fileId: out.fileId,
+    generation: out.generation,
+    metaGeneration: out.metaGeneration,
+    serverPseudonym: out.serverPseudonym
+  });
+  const st = await adapter.stat(it.path);
+  ctx.store.patchContentState(it.path, {
+    hash: it.localHash ?? await sha256Hex(data),
+    serverHash: out.cipherHash,
+    revision: out.revision,
+    mtime: st?.mtime ?? mtime,
+    size: data.byteLength
+  });
+  return "done";
+}
+function buildReverseJob(job, now, opts = {}) {
+  if (job.kind !== "local-replace-remote") throw new ReplaceJobError("A reverse job can only be generated for the original job", "invalid-state");
+  const items = [];
+  const deletedIds = new Set(
+    job.items.filter((i) => i.action === "delete" && i.status === "done" && i.fileId !== void 0).map((i) => i.fileId)
+  );
+  const reDeleted = /* @__PURE__ */ new Map();
+  for (const it of job.items) {
+    if (it.status !== "done" || it.action === "keep") continue;
+    const common = {
+      path: it.path,
+      fileId: it.fileId,
+      serverPath: it.serverPath,
+      operationId: newOperationId(),
+      status: "pending",
+      snapshotFile: it.snapshotFile,
+      snapshotHash: it.snapshotHash,
+      snapshotGeneration: it.snapshotGeneration
+    };
+    if (it.action === "update") {
+      items.push({
+        ...common,
+        action: "update",
+        source: "snapshot",
+        expectedRevision: it.resultRevision ?? 0,
+        // 写回时的世代下限：原作业写出的那一版
+        remoteGeneration: it.resultGeneration,
+        remoteMetaGeneration: it.resultMetaGeneration ?? it.remoteMetaGeneration
+      });
+    } else if (it.action === "create" || it.action === "restore") {
+      const rd = {
+        ...common,
+        action: "delete",
+        source: "snapshot",
+        expectedRevision: it.resultRevision ?? 0,
+        snapshotFile: void 0
+      };
+      items.push(rd);
+      if (it.fileId !== void 0 && deletedIds.has(it.fileId)) {
+        reDeleted.set(it.fileId, {
+          operationId: rd.operationId,
+          resultGeneration: it.resultGeneration,
+          resultMetaGeneration: it.resultMetaGeneration
+        });
+      }
+    } else if (it.action === "delete") {
+      items.push({
+        ...common,
+        action: "restore",
+        source: "snapshot",
+        // 墓碑的删除 revision（原作业的删除结果）是恢复的防复活锚点
+        expectedRevision: it.resultRevision ?? 0,
+        remoteGeneration: it.remoteGeneration,
+        remoteMetaGeneration: it.remoteMetaGeneration
+      });
+    }
+  }
+  for (const rr of items) {
+    const link = rr.action === "restore" && rr.fileId !== void 0 ? reDeleted.get(rr.fileId) : void 0;
+    if (link === void 0) continue;
+    rr.tombstoneOf = link.operationId;
+    rr.expectedRevision = 0;
+    rr.remoteGeneration = Math.max(rr.remoteGeneration ?? 0, link.resultGeneration ?? 0);
+    rr.remoteMetaGeneration = link.resultMetaGeneration ?? rr.remoteMetaGeneration;
+  }
+  sortItems(items);
+  return {
+    ...job,
+    jobId: jobIdNow(),
+    kind: "reverse",
+    parentJobId: job.jobId,
+    createdAt: now,
+    state: "planned",
+    // 接入向导里的正向作业完成后本设备已经接入：回滚是普通（已接入）作业，不能继承向导上下文——
+    // 否则执行许可会因「接入状态已变」把它挡死。调用方按当前接入状态传入
+    bootstrapContext: opts.bootstrapContext ?? job.bootstrapContext,
+    items,
+    counts: countItems(items, job.counts.outOfScope),
+    snapshotBytes: 0,
+    snapshotComplete: false,
+    ownSequences: [],
+    confirmedAt: void 0,
+    completedAt: void 0,
+    staleReason: void 0,
+    lastBlock: void 0,
+    plannedHeadSequence: job.plannedHeadSequence
+  };
+}
+async function refreshReverseWatermark(ctx, job) {
+  const info = await ctx.client.info();
+  job.plannedHeadSequence = info.headSequence ?? info.latestSequence;
+  job.repoEpoch = info.repoEpoch ?? job.repoEpoch;
+}
+function jobUnfinished(job) {
+  return job !== null && (job.state === "confirmed" || job.state === "running" || job.state === "interrupted");
+}
+function replaceCapabilities(job, executionEnabled) {
+  if (job === null) return { preview: true, executeForward: executionEnabled, resume: false, abandon: false, reverse: false };
+  const unfinished = jobUnfinished(job);
+  return {
+    preview: true,
+    executeForward: executionEnabled,
+    resume: unfinished && (job.kind === "reverse" || executionEnabled),
+    abandon: unfinished,
+    reverse: job.kind === "local-replace-remote" && job.items.some((i) => i.status === "done")
+  };
+}
+async function abandonReplaceJob(ctx, job) {
+  job.state = "abandoned";
+  await persistJob(ctx, job);
+}
+
+// src/bootstrap/replace-remote-modal.ts
+var STAGED_NOTE = "The execution entry point for \"Replace Remote with Local\" is in acceptance and off by default: only a read-only diff preview can be generated here. To run it, turn it on in Settings → LiteSync → Advanced → Advanced Recovery. Jobs that have already started can still be diagnosed, abandoned or rolled back.";
+var LABEL = {
+  update: "Overwrite Remote",
+  delete: "Delete from Remote",
+  create: "Create on Remote",
+  keep: "Identical",
+  restore: "Rebuild from Restore Point"
+};
+var ReplaceRemoteModal = class extends import_obsidian6.Modal {
+  constructor(app, ctx, opts) {
+    super(app);
+    this.ctx = ctx;
+    this.opts = opts;
+    this.busy = false;
+  }
+  onOpen() {
+    this.titleEl.setText("Replace Remote with Local (Advanced Recovery)");
+    const job = this.ctx.store.state.replaceJob;
+    if (job && jobUnfinished(job)) this.renderResume(job);
+    else this.renderIntro(job);
+  }
+  onClose() {
+    this.contentEl.empty();
+    if (!this.busy && !jobUnfinished(this.ctx.store.state.replaceJob)) this.opts.releaseSync();
+  }
+  renderIntro(last) {
+    const { contentEl } = this;
+    contentEl.empty();
+    const caps = replaceCapabilities(last, this.opts.executionEnabled);
+    contentEl.createEl("p", {
+      text: "This is a high-risk recovery operation: the remote vault becomes a copy of this device's sync scope — files with different content are overwritten by the local copy, files that only exist on the remote are deleted (deletions are recorded and can be restored from history), and files that only exist locally are uploaded. Other devices receive these changes on their next sync."
+    });
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "Before it runs it will: ① generate a full diff preview; ② ask you to type the vault name to confirm; ③ save the original remote versions of everything that will be overwritten or deleted into the plugin directory as a restore point. If the remote or local side changes in a way the preview does not cover, it pauses immediately. To just initialize an empty vault from the local content, use the setup wizard's \"Initialize Empty Vault from Local\" instead."
+    });
+    if (!caps.executeForward) contentEl.createEl("p", { cls: "litesync-history-meta", text: STAGED_NOTE });
+    const status = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const btn = footer.createEl("button", { text: caps.executeForward ? "Generate Diff Preview" : "Generate Read-Only Diff Preview", cls: "mod-cta" });
+    btn.onclick = () => void this.plan(btn, status);
+    if (last && caps.reverse) {
+      footer.createEl("button", { text: "Roll Back the Last Replace…" }).onclick = () => void this.prepareReverse(last, status);
+    }
+    footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+  }
+  async plan(btn, status) {
+    if (this.busy) return;
+    this.busy = true;
+    btn.disabled = true;
+    try {
+      status.setText("Waiting for sync to converge…");
+      await this.opts.beforePlan?.();
+      const job = await planReplaceRemote(this.ctx, {
+        vaultName: this.opts.vaultName,
+        vaultChoice: this.opts.vaultChoice,
+        bootstrapContext: this.opts.bootstrapContext,
+        onProgress: (p) => status.setText(`\u6BD4\u8F83\u4E2D ${p.done}/${p.total}\uFF1A${p.current}`)
+      });
+      this.renderPreview(job);
+    } catch (e) {
+      status.setText(`\u65E0\u6CD5\u751F\u6210\u9884\u89C8\uFF1A${e instanceof Error ? e.message : String(e)}`);
+      btn.disabled = false;
+    } finally {
+      this.busy = false;
+    }
+  }
+  async prepareReverse(job, status) {
+    try {
+      const rev = buildReverseJob(job, Date.now(), { bootstrapContext: !this.ctx.store.bootstrapReady });
+      await refreshReverseWatermark(this.ctx, rev);
+      this.renderPreview(rev);
+    } catch (e) {
+      status.setText(`\u65E0\u6CD5\u751F\u6210\u56DE\u6EDA\uFF1A${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  renderPreview(job) {
+    const { contentEl } = this;
+    contentEl.empty();
+    const reverse = job.kind === "reverse";
+    contentEl.createEl("p", {
+      text: reverse ? "Rollback preview: restores the remote to the state before the last replace. This device then follows the restored remote; local copies that will be replaced are backed up to the recovery directory first." : `\u5DEE\u5F02\u9884\u89C8\uFF08\u76EE\u6807\u4ED3\u5E93\u300C${job.vaultName || "Default Vault"}\u300D\uFF09\uFF1A`
+    });
+    const grid = contentEl.createDiv({ cls: "litesync-plan-counts" });
+    const cell = (label, n) => {
+      const c = grid.createDiv({ cls: "litesync-plan-count" });
+      c.createEl("strong", { text: String(n) });
+      c.createSpan({ text: label });
+    };
+    cell(reverse ? "Write Back the Old Version" : "Overwrite Remote", job.counts.update);
+    cell(reverse ? "Delete" : "Delete from Remote", job.counts.delete);
+    cell(reverse ? "Rebuild from Restore Point" : "Create on Remote", job.counts.create);
+    cell("Identical", job.counts.keep);
+    cell("Out of scope (untouched)", job.counts.outOfScope);
+    const list = contentEl.createDiv({ cls: "litesync-plan-list" });
+    const shown = job.items.filter((i) => i.action !== "keep");
+    if (shown.length === 0) list.setText("Both sides already match — there are no files to change.");
+    for (const it of shown.slice(0, 300)) list.createDiv({ text: `${LABEL[it.action]} \xB7 ${it.path}` });
+    if (shown.length > 300) list.createDiv({ text: `\u2026\u8FD8\u6709 ${shown.length - 300} \u9879` });
+    if (shown.length === 0) {
+      const footer2 = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+      footer2.createEl("button", { text: "Close", cls: "mod-cta" }).onclick = () => this.close();
+      return;
+    }
+    if (!reverse && !replaceCapabilities(null, this.opts.executionEnabled).executeForward) {
+      contentEl.createEl("p", {
+        cls: "litesync-history-meta",
+        text: "This is a read-only preview: no restore point was saved and nothing was written." + STAGED_NOTE
+      });
+      const footer2 = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+      footer2.createEl("button", { text: "Close", cls: "mod-cta" }).onclick = () => this.close();
+      return;
+    }
+    const phrase = confirmPhrase(job);
+    contentEl.createEl("p", { text: `\u786E\u8BA4\u8981\u6267\u884C\uFF0C\u8BF7\u8F93\u5165\u300C${phrase}\u300D\uFF1A` });
+    const input = contentEl.createEl("input", { type: "text", cls: "litesync-modal-input" });
+    input.setAttribute("autocomplete", "off");
+    const status = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const btn = footer.createEl("button", { text: "Save Restore Point and Run", cls: "mod-warning" });
+    btn.disabled = true;
+    input.addEventListener("input", () => {
+      btn.disabled = job.state === "planned" && input.value.trim() !== phrase;
+    });
+    footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+    btn.onclick = () => {
+      if (job.state !== "planned") {
+        void this.execute(job, status, btn);
+        return;
+      }
+      const ok = confirmReplaceJobChecked(this.ctx, job, input.value, Date.now());
+      if (!ok.ok) {
+        status.setText(ok.reason);
+        return;
+      }
+      void this.execute(job, status, btn);
+    };
+  }
+  renderResume(job) {
+    const { contentEl } = this;
+    contentEl.empty();
+    const caps = replaceCapabilities(job, this.opts.executionEnabled);
+    const done = job.items.filter((i) => i.status === "done").length;
+    contentEl.createEl("p", {
+      text: `\u6709\u4E00\u4E2A\u672A\u5B8C\u6210\u7684${job.kind === "reverse" ? "Roll Back" : "Replace"}\u4F5C\u4E1A\uFF08\u5DF2\u5B8C\u6210 ${done}/${job.items.length} \u9879\uFF09\u3002\u5728\u4F60\u7EE7\u7EED\u6216\u653E\u5F03\u4E4B\u524D\uFF0C\u666E\u901A\u540C\u6B65\u4FDD\u6301\u6682\u505C\u3002\u7EE7\u7EED\u6267\u884C\u4F1A\u6CBF\u7528\u540C\u4E00\u6279\u5E42\u7B49\u952E\uFF0C\u5DF2\u5B8C\u6210\u7684\u4E0D\u4F1A\u91CD\u590D\u5199\u5165\u3002`
+    });
+    const lastError = job.staleReason ?? job.items.find((i) => i.error)?.error;
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: `\u4F5C\u4E1A\u72B6\u6001\uFF1A${job.state}` + (lastError ? `\uFF1B\u6700\u8FD1\u4E00\u6B21\u4E2D\u65AD\u539F\u56E0\uFF1A${lastError}` : "") + `\uFF1B\u6062\u590D\u70B9\uFF1A${recoveryDir(this.ctx, job.parentJobId ?? job.jobId)}`
+    });
+    if (!caps.resume) {
+      contentEl.createEl("p", {
+        cls: "litesync-history-meta",
+        text: "Running the forward replace requires turning on Settings → Advanced → Advanced Recovery first (acceptance stage). You can abandon it now, or roll back the parts that are already done."
+      });
+    }
+    const status = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    if (caps.resume) {
+      const btn = footer.createEl("button", { text: "Continue", cls: "mod-cta" });
+      btn.onclick = () => void this.execute(job, status, btn);
+    }
+    if (caps.abandon) {
+      footer.createEl("button", { text: "Abandon Job" }).onclick = () => {
+        void (async () => {
+          await abandonReplaceJob(this.ctx, job);
+          this.opts.releaseSync();
+          new import_obsidian6.Notice("Job abandoned: the completed entries are kept (a rollback can be generated here), and normal sync has resumed.", 1e4);
+          this.close();
+        })();
+      };
+    }
+    if (caps.abandon && caps.reverse) {
+      footer.createEl("button", { text: "Abandon and Roll Back the Completed Parts…" }).onclick = () => {
+        void (async () => {
+          await abandonReplaceJob(this.ctx, job);
+          await this.prepareReverse(job, status);
+        })();
+      };
+    }
+    footer.createEl("button", { text: "Close" }).onclick = () => this.close();
+  }
+  async execute(job, status, btn) {
+    if (this.busy) return;
+    this.busy = true;
+    btn.disabled = true;
+    this.opts.holdSync();
+    const show = (p) => {
+      const what = p.phase === "snapshot" ? "Save Restore Point" : p.phase === "verify" ? "Review Remote Changes" : "Run";
+      status.setText(p.total ? `${what} ${p.done}/${p.total}${p.current ? `\uFF1A${p.current}` : ""}` : `${what}\u2026`);
+    };
+    try {
+      await this.opts.beforeResume?.();
+      const permit = openReplacePermit(this.ctx, job);
+      if (!job.snapshotComplete) await saveRecoveryPoint(this.ctx, job, show, permit);
+      const r = await runReplaceJob(this.ctx, job, show, permit);
+      if (r.state === "completed") {
+        this.opts.releaseSync();
+        await this.opts.onCompleted?.(job);
+        this.renderDone(job);
+        return;
+      }
+      this.opts.releaseSync();
+      this.renderStale(job, r.reason ?? "");
+    } catch (e) {
+      if (e instanceof ReplaceJobError && e.code === "blocked") {
+        status.setText(`${e.message}\u3002\u5904\u7406\u597D\u4E4B\u540E\u53EF\u4EE5\u7EE7\u7EED\uFF08\u5DF2\u5B8C\u6210\u7684\u4E0D\u4F1A\u91CD\u590D\uFF0C\u6062\u590D\u70B9\u5B8C\u597D\uFF09\u3002`);
+      } else {
+        status.setText(`\u6267\u884C\u4E2D\u65AD\uFF08\u53EF\u7A0D\u540E\u7EE7\u7EED\uFF0C\u5DF2\u5B8C\u6210\u7684\u4E0D\u4F1A\u91CD\u590D\uFF09\uFF1A${e instanceof Error ? e.message : String(e)}`);
+      }
+      btn.disabled = false;
+      btn.setText("Continue");
+    } finally {
+      this.busy = false;
+    }
+  }
+  renderDone(job) {
+    const { contentEl } = this;
+    contentEl.empty();
+    const c = job.counts;
+    contentEl.createEl("p", {
+      text: job.kind === "reverse" ? "Rollback complete: the remote is restored to the state before the replace. This device follows the remote in the next sync; the local copies that were replaced are backed up." : `\u66FF\u6362\u5B8C\u6210\uFF1A\u8986\u76D6 ${c.update}\u3001\u5220\u9664 ${c.delete}\u3001\u65B0\u5EFA ${c.create}\u3002\u5176\u4ED6\u8BBE\u5907\u4E0B\u6B21\u540C\u6B65\u65F6\u4F1A\u6536\u5230\u8FD9\u4E9B\u53D8\u5316\u3002`
+    });
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: `\u6062\u590D\u70B9\u4E0E\u5907\u4EFD\u4FDD\u5B58\u5728\u63D2\u4EF6\u76EE\u5F55\uFF1A${recoveryDir(this.ctx, job.kind === "reverse" ? job.jobId : job.jobId)}`
+    });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    if (job.kind === "local-replace-remote") {
+      footer.createEl("button", { text: "Generate Rollback…" }).onclick = () => void this.prepareReverse(job, contentEl.createDiv());
+    }
+    footer.createEl("button", { text: "Close", cls: "mod-cta" }).onclick = () => this.close();
+  }
+  renderStale(job, reason) {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("p", { text: "Job paused: the remote or local side changed in a way the preview does not cover; continuing may overwrite content that should not be overwritten." });
+    contentEl.createEl("p", { cls: "litesync-history-meta", text: reason });
+    const done = job.items.filter((i) => i.status === "done").length;
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: `\u5DF2\u5B8C\u6210 ${done}/${job.items.length} \u9879\uFF08\u4FDD\u7559\uFF09\u3002\u8BF7\u91CD\u65B0\u751F\u6210\u9884\u89C8\u786E\u8BA4\u5269\u4F59\u5DEE\u5F02\uFF1B\u4E5F\u53EF\u4EE5\u56DE\u6EDA\u5DF2\u5B8C\u6210\u7684\u90E8\u5206\u3002`
+    });
+    const status = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const again = footer.createEl("button", { text: "Preview Again", cls: "mod-cta" });
+    again.onclick = () => void this.plan(again, status);
+    if (job.kind === "local-replace-remote" && done > 0) {
+      footer.createEl("button", { text: "Roll Back the Completed Parts…" }).onclick = () => void this.prepareReverse(job, status);
+    }
+    footer.createEl("button", { text: "Close" }).onclick = () => this.close();
+  }
+};
+
 // src/bootstrap/bootstrap-types.ts
 var PENDING_BOOTSTRAP = { status: "pending" };
 function classifyBootstrap(localCount, remoteCount) {
@@ -5486,14 +7401,25 @@ function classifyBootstrap(localCount, remoteCount) {
 function vaultPickerVisible(listSucceeded, hasSetter) {
   return listSucceeded && hasSetter;
 }
+function linkedVaultToSkip(vaults, linkVaultId, vaultChoice) {
+  if (!linkVaultId || vaultChoice !== linkVaultId) return null;
+  return vaults.find((v) => v.current === true && v.id === linkVaultId) ?? null;
+}
+function emptyRemoteInit(s) {
+  const encrypted = s.keyDocEnabled || (s.encryptionState ?? "plaintext") !== "plaintext";
+  if (!encrypted) return "set-password";
+  return s.keyDocEnabled && s.unlocked && (s.keyEpoch ?? 0) > 0 ? "join-encrypted" : "blocked";
+}
 
 // src/bootstrap/bootstrap-modal.ts
-var BootstrapWizardModal = class extends import_obsidian6.Modal {
+var BootstrapWizardModal = class extends import_obsidian7.Modal {
   constructor(app, ctx, hooks) {
     super(app);
     this.ctx = ctx;
     this.hooks = hooks;
     this.busy = false;
+    /** 跳过了选库页时，目标仓库（来自连接链接）：向导顶部注明，并给出「选择其他仓库…」。 */
+    this.linkVault = null;
   }
   onOpen() {
     this.titleEl.setText("LiteSync New Device Setup");
@@ -5509,7 +7435,7 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
    * **用户级 Token**（设备凭据绑定单仓库、X-Vault-ID 对它无效——这是刻意的
    * 最小权限设计），此时提示先在设置里重新填入 API Token。
    */
-  async runVaultPicker() {
+  async runVaultPicker(force = false) {
     let vaults = [];
     let listOk = true;
     try {
@@ -5521,6 +7447,13 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
       void this.runPreflight();
       return;
     }
+    const linked = force ? null : linkedVaultToSkip(vaults, this.hooks.linkVaultId, this.hooks.vaultChoice?.());
+    if (linked) {
+      this.linkVault = { id: linked.id, name: linked.name || linked.id };
+      void this.runPreflight();
+      return;
+    }
+    this.linkVault = null;
     let tokenType = "root";
     try {
       tokenType = (await this.ctx.client.whoami()).tokenType ?? "root";
@@ -5648,6 +7581,48 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
   onClose() {
     this.hooks.onClosed();
   }
+  /**
+   * 已加密的空远端（预发布实测缺陷，2026-11-22）：用本设备刚解锁的现有密钥接入，不调用 enableE2ee*、不要求新密码。
+   * 本地也空 → 完成接入，不上传任何东西；本地有文件 → 完成接入后由普通同步以 LSE3 密文上传，作为远端的初始内容。
+   * 和「设置仓库密码」那条路一样，完成接入前重跑 preflight：completeBootstrap 写进正式 binding 的 keyEpoch
+   * 必须是解锁之后服务器给的值（用旧值会产出 AAD 错绑的密文）。
+   */
+  renderJoinEncryptedEmpty(contentEl, pre, init, run) {
+    const footer = () => contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    if (init === "blocked") {
+      contentEl.createEl("p", {
+        text: "The remote vault's encryption state is incomplete: the encryption state the server reports does not match the key document (encryption may have been interrupted on another device). To avoid writing content that cannot be decrypted, joining has stopped and nothing was changed locally or on the server. Finish the operation on the device that enabled encryption, or ask the server administrator to check it, then open the setup wizard again."
+      });
+      footer().createEl("button", { text: "Maybe later" }).onclick = () => this.close();
+      return;
+    }
+    const n = pre.localPaths.length;
+    contentEl.createEl("p", {
+      text: n === 0 ? "The remote is an encrypted empty vault and there are no local files either. You have already unlocked it with the vault password, so you can finish joining; new notes created later sync as ciphertext." : `\u8FDC\u7AEF\u662F\u4E00\u4E2A\u5DF2\u52A0\u5BC6\u7684\u7A7A\u4ED3\u5E93\u3002\u5DF2\u7ECF\u7528\u4ED3\u5E93\u5BC6\u7801\u89E3\u9501\uFF1A\u5B8C\u6210\u63A5\u5165\u540E\uFF0C\u672C\u8BBE\u5907\u7684 ${n} \u4E2A\u6587\u4EF6\u5C06\u7528\u8FD9\u4E2A\u4ED3\u5E93\u73B0\u6709\u7684\u5BC6\u94A5\u52A0\u5BC6\u4E0A\u4F20\uFF0C\u4F5C\u4E3A\u8FDC\u7AEF\u7684\u521D\u59CB\u5185\u5BB9\u3002`
+    });
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "No need to set a new password: the vault password is the one you just unlocked with."
+    });
+    const f = footer();
+    const label = n === 0 ? "Finish Joining" : "Upload Local Files (Encrypted)";
+    const btn = f.createEl("button", { text: label, cls: "mod-cta" });
+    btn.onclick = () => void run(btn, label, async () => {
+      const fresh = await preflight(this.ctx);
+      const still = emptyRemoteInit({
+        keyDocEnabled: fresh.e2eeEnabled,
+        encryptionState: fresh.info.encryptionState,
+        unlocked: this.ctx.e2ee.unlocked,
+        keyEpoch: fresh.info.keyEpoch
+      });
+      if (fresh.remoteFiles.length > 0 || still !== "join-encrypted") {
+        throw new Error("The remote changed in the meantime (it has files now, or the encryption state differs); nothing was changed. Click \"Maybe later\" and open the setup wizard again");
+      }
+      await bootstrapLocalInit(this.ctx, fresh);
+      new import_obsidian7.Notice(n === 0 ? "Joined this encrypted vault ✓" : `\u5DF2\u63A5\u5165\uFF0C\u6B63\u5728\u4EE5\u5BC6\u6587\u4E0A\u4F20 ${n} files from remote ✓`);
+    });
+    f.createEl("button", { text: "Maybe later" }).onclick = () => this.close();
+  }
   renderE2eeNote(contentEl) {
     contentEl.createEl("p", {
       cls: "litesync-history-meta",
@@ -5660,13 +7635,13 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
    * WAL/备份，与新仓库的隐私预期不符；既有明文仓库（远端非空）不受影响。
    */
   renderE2eeButton(footer) {
-    footer.createEl("button", { text: "Set E2EE password and initialize", cls: "mod-cta" }).onclick = () => {
+    footer.createEl("button", { text: "Initialize Empty Vault from Local (Set Vault Password)", cls: "mod-cta" }).onclick = () => {
       new EnableE2eeModal(
         this.app,
-        this.hooks.trustDevice?.() ?? false,
-        async (password, trustDevice) => {
+        this.hooks.keyNote?.() ?? "",
+        async (password) => {
           await enableE2eeOnEmptyRemote(this.ctx, password);
-          await this.hooks.setTrustDevice?.(trustDevice);
+          await this.hooks.afterKeyAvailable?.();
           const fresh = await preflight(this.ctx);
           await bootstrapLocalInit(this.ctx, fresh);
           this.close();
@@ -5679,6 +7654,56 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
         }
       ).open();
     };
+  }
+  /**
+   * 接入向导里的「用本地完整替换远端」（ADR-016）：作业完成后以 local-replace 模式完成接入。
+   *
+   * 完成接入时**不再**跑 preflight：那会因为账本归属尚未确立而把作业刚建立的跟踪状态
+   * 当成「别的仓库的旧账」整本作废。直接用 /info 与作业记录的计划水位完成接入——
+   * 水位之后的变更已核对全是本作业写入的，普通同步拉到它们时按 serverHash 直接对齐。
+   */
+  async openReplace(pre) {
+    let name = "";
+    try {
+      name = (await this.ctx.client.listVaults()).find((v) => v.current)?.name ?? "";
+    } catch {
+    }
+    new ReplaceRemoteModal(this.app, this.ctx, {
+      bootstrapContext: true,
+      executionEnabled: this.hooks.replaceRemoteEnabled?.() ?? false,
+      vaultName: name,
+      vaultChoice: this.hooks.vaultChoice?.() ?? "",
+      // 接入向导期间 bootstrap 仍是 pending，普通同步本来就被拦住
+      holdSync: () => {
+      },
+      releaseSync: () => {
+      },
+      onCompleted: async (job) => {
+        if (job.kind !== "local-replace-remote") {
+          this.close();
+          return;
+        }
+        const info = await this.ctx.client.info();
+        completeBootstrap(
+          this.ctx,
+          {
+            info,
+            snapshotSequence: job.plannedHeadSequence,
+            repoEpoch: job.repoEpoch,
+            remoteFiles: [],
+            localPaths: [],
+            commonCount: 0,
+            e2eeEnabled: this.ctx.e2ee.enabled,
+            // 继承锚在本向导的 preflight 里已核验过（PL-06）；接入完成时据此采纳
+            inheritedTrust: pre.inheritedTrust
+          },
+          "local-replace"
+        );
+        await this.ctx.store.save();
+        this.close();
+        this.hooks.onDone();
+      }
+    }).open();
   }
   async runPreflight() {
     try {
@@ -5697,9 +7722,79 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
       footer.createEl("button", { text: "Maybe later" }).onclick = () => this.close();
     }
   }
+  /**
+   * 配对继承的可信检查点核验不通过（0.20.1 / 复审 PL-06）：停在这里，一个文件都不写。
+   * 两条出路都要用户明确选择——重新配对（推荐），或读过风险说明后改为首次信任；绝不静默降级。
+   */
+  renderTrustRejected(message) {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("p").createEl("strong", { text: "The vault state on the server cannot be confirmed as trustworthy — joining has stopped" });
+    contentEl.createEl("p", { text: message });
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "This connection link claims that this device inherits a checkpoint the issuing device has already verified, but the state the server gives now does not pass verification. To avoid writing content that may have been rolled back or swapped into this device as the latest state, joining has stopped: no local file was touched and nothing was written on the server."
+    });
+    contentEl.createEl("p", { text: "You can:" });
+    const opt1 = contentEl.createDiv({ cls: "litesync-hunk" });
+    opt1.createDiv({ cls: "litesync-hunk-label", text: "Pair Again (Recommended)" });
+    opt1.createDiv({
+      cls: "litesync-history-meta",
+      text: "Sync once on the device that issued the link and confirm everything is fine there, then generate a new connection link and import it. Links created on the web app do not inherit a checkpoint and are marked as first trust."
+    });
+    const opt2 = contentEl.createDiv({ cls: "litesync-hunk" });
+    opt2.createDiv({ cls: "litesync-hunk-label", text: "Switch to First Trust (Explicit Confirmation)" });
+    opt2.createDiv({
+      cls: "litesync-history-meta",
+      text: "Drop the inherited checkpoint: this device will trust the state the server currently gives, and rollback detection starts from there. Only do this if you are sure the server just did a legitimate restore or migration and the device that issued the link has not caught up yet."
+    });
+    const confirmBox = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    if (this.hooks.repairPairing) {
+      footer.createEl("button", { text: "Paste a New Connection Link…", cls: "mod-cta" }).onclick = () => {
+        this.close();
+        this.hooks.repairPairing?.();
+      };
+    }
+    footer.createEl("button", { text: "Switch to First Trust…" }).onclick = () => {
+      confirmBox.empty();
+      confirmBox.createDiv({ text: "Confirm dropping the inherited checkpoint and joining with first trust? This step cannot be undone (you can pair again later)." });
+      const yes = confirmBox.createEl("button", { text: "I Understand the Risk, Switch to First Trust", cls: "mod-warning" });
+      yes.onclick = () => {
+        void (async () => {
+          await discardInheritedTrust(this.ctx);
+          contentEl.empty();
+          contentEl.createDiv({ text: "Detecting the remote vault…", cls: "litesync-history-meta" });
+          await this.runPreflight();
+        })();
+      };
+    };
+    footer.createEl("button", { text: "Maybe later" }).onclick = () => this.close();
+  }
   renderChoices(pre) {
     const { contentEl } = this;
     contentEl.empty();
+    if (pre.inheritedTrust?.kind === "rejected") {
+      this.renderTrustRejected(pre.inheritedTrust.message);
+      return;
+    }
+    if (this.linkVault) {
+      const row = contentEl.createDiv({ cls: "litesync-history-meta litesync-wizard-target" });
+      row.appendText(`\u76EE\u6807\u4ED3\u5E93\uFF1A\u300C${this.linkVault.name}\u300D\uFF08\u6765\u81EA\u8FDE\u63A5\u94FE\u63A5\uFF0C\u8FDE\u63A5\u524D\u5DF2\u6838\u5BF9\uFF09`);
+      const other = row.createEl("button", { text: "Choose Another Vault…" });
+      other.onclick = () => {
+        if (this.busy) return;
+        contentEl.empty();
+        contentEl.createDiv({ text: "Reading the Vault List…", cls: "litesync-history-meta" });
+        void this.runVaultPicker(true);
+      };
+    }
+    if (pre.inheritedTrust?.kind === "verified") {
+      contentEl.createDiv({
+        cls: "litesync-history-meta",
+        text: "The inherited checkpoint was verified: the server state is not older than the one the issuing device confirmed, and the checkpoint chain links up" + (pre.inheritedTrust.extended > 0 ? `\uFF08\u4E4B\u540E\u7684 ${pre.inheritedTrust.extended} \u4EFD\u7B7E\u540D\u68C0\u67E5\u70B9\u4E5F\u5DF2\u9010\u4E00\u9A8C\u8BC1\uFF0C\u5DF2\u786E\u8BA4\u5230\u4F4D\u7F6E ${pre.inheritedTrust.verifiedHead}\uFF09\u3002` : "\u3002")
+      });
+    }
     contentEl.createDiv({
       cls: "litesync-history-meta",
       text: `Remote ${pre.remoteFiles.length} files · local ${pre.localPaths.length} files · same path ${pre.commonCount} `
@@ -5707,7 +7802,7 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
     if (pre.e2eeEnabled && this.ctx.e2ee.needsUnlock) {
       contentEl.createEl("p", { text: "This sync vault has end-to-end encryption enabled — you must unlock before joining." });
       const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
-      footer.createEl("button", { text: "Unlock E2EE…", cls: "mod-cta" }).onclick = () => {
+      footer.createEl("button", { text: "Unlock Vault…", cls: "mod-cta" }).onclick = () => {
         this.hooks.openUnlock(() => {
           contentEl.empty();
           contentEl.createDiv({ text: "Detecting the remote vault…", cls: "litesync-history-meta" });
@@ -5738,6 +7833,18 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
     const onProgress = (p) => {
       progressEl.setText(`Processing ${p.done}/${p.total}\uFF1A${p.current}`);
     };
+    if (scenario === "both-empty" || scenario === "local-only") {
+      const init = emptyRemoteInit({
+        keyDocEnabled: pre.e2eeEnabled,
+        encryptionState: pre.info.encryptionState,
+        unlocked: this.ctx.e2ee.unlocked,
+        keyEpoch: pre.info.keyEpoch
+      });
+      if (init !== "set-password") {
+        this.renderJoinEncryptedEmpty(contentEl, pre, init, run);
+        return;
+      }
+    }
     switch (scenario) {
       case "both-empty": {
         contentEl.createEl("p", { text: "Both the local and remote vaults are empty. Set an end-to-end encryption password to finish initializing." });
@@ -5760,42 +7867,60 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
           text: `The local vault is empty. All ${pre.remoteFiles.length} files will be downloaded from the remote.`
         });
         const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
-        const btn = footer.createEl("button", { text: "Restore This Device from Remote", cls: "mod-cta" });
-        btn.onclick = () => void run(btn, "Restore", async () => {
+        const btn = footer.createEl("button", { text: "Download to This Device", cls: "mod-cta" });
+        btn.onclick = () => void run(btn, "Download", async () => {
           await bootstrapRemoteWins(this.ctx, pre, onProgress);
-          new import_obsidian6.Notice(`Restored ${pre.remoteFiles.length} files from remote ✓`);
+          new import_obsidian7.Notice(`\u5DF2\u4E0B\u8F7D ${pre.remoteFiles.length} \u4E2A\u6587\u4EF6\u5230\u672C\u673A \u2713`);
         });
         break;
       }
       case "both": {
         contentEl.createEl("p", {
-          text: `The current vault already contains ${pre.localPaths.length} files, and the remote already has ${pre.remoteFiles.length} files. Choose how to join:`
+          text: `The current vault already contains ${pre.localPaths.length} files, and the remote already has ${pre.remoteFiles.length} \u4E2A\u6587\u4EF6\u3002\u8BF7\u9009\u62E9\u9996\u6B21\u540C\u6B65\u65B9\u5F0F\uFF1A`
         });
-        const optA = contentEl.createDiv({ cls: "litesync-hunk" });
-        optA.createDiv({ cls: "litesync-hunk-label", text: "Restore from remote, replacing local content (recommended for new devices)" });
-        optA.createDiv({
-          cls: "litesync-history-meta",
-          text: "Files synced on this device take the remote version; differing local content is moved to the trash first, never permanently deleted."
-        });
-        const btnA = optA.createEl("button", { text: "Restore This Device from Remote", cls: "mod-cta" });
-        btnA.onclick = () => void run(btnA, "Restore", async () => {
-          await bootstrapRemoteWins(this.ctx, pre, onProgress);
-          new import_obsidian6.Notice("Restored this device from remote ✓ (replaced local content is in the trash)");
-        });
+        const remoteOnly = pre.remoteFiles.length - pre.commonCount;
+        const localOnly = pre.localPaths.length - pre.commonCount;
         const optB = contentEl.createDiv({ cls: "litesync-hunk" });
-        optB.createDiv({ cls: "litesync-hunk-label", text: "Keep local content and merge with remote" });
+        optB.createDiv({ cls: "litesync-hunk-label", text: "Merge Local and Remote (Recommended)" });
         optB.createDiv({
           cls: "litesync-history-meta",
-          text: "Neither side loses data: complementary files sync to each other; Markdown at the same path with different content goes to the conflict resolver, and other files keep both versions."
+          text: `\u4E24\u8FB9\u6570\u636E\u90FD\u4E0D\u4E22\uFF1A\u8FDC\u7AEF\u72EC\u6709\u7684 ${remoteOnly} \u4E2A\u4E0B\u8F7D\u5230\u672C\u5730\u3001\u672C\u5730\u72EC\u6709\u7684 ${localOnly} \u4E2A\u4E0A\u4F20\uFF1B\u540C\u8DEF\u5F84\u7684 ${pre.commonCount} \u4E2A\u5185\u5BB9\u76F8\u540C\u5373\u76F4\u63A5\u5BF9\u9F50\uFF0C\u4E0D\u540C\u7684 Markdown \u8FDB\u5165\u51B2\u7A81\u89E3\u51B3\u5668\uFF08\u6CA1\u6709\u5171\u540C\u7956\u5148\u65F6\u4E0D\u5F3A\u884C\u5408\u5E76\uFF09\uFF0C\u5176\u4ED6\u6587\u4EF6\u4FDD\u7559\u4E24\u4E2A\u7248\u672C\u3002`
         });
-        const btnB = optB.createEl("button", { text: "Merge with Remote" });
+        const btnB = optB.createEl("button", { text: "Merge Local and Remote", cls: "mod-cta" });
         btnB.onclick = () => void run(btnB, "Merge", async () => {
           const r = await bootstrapMerge(this.ctx, pre, onProgress);
-          new import_obsidian6.Notice(
+          new import_obsidian7.Notice(
             `Merge complete ✓ downloaded ${r.downloaded}, uploaded ${r.uploaded}` + (r.conflicts > 0 ? `\u3001${r.conflicts} conflicts pending (see the status bar)` : ""),
             1e4
           );
         });
+        const optA = contentEl.createDiv({ cls: "litesync-hunk" });
+        optA.createDiv({ cls: "litesync-hunk-label", text: "Restore Local from Remote (Remote Replaces Local)" });
+        optA.createDiv({
+          cls: "litesync-history-meta",
+          text: `\u672C\u8BBE\u5907\u7684\u540C\u6B65\u8303\u56F4\u4EE5\u8FDC\u7AEF\u4E3A\u51C6\uFF1A\u4E0B\u8F7D\u8FDC\u7AEF\u72EC\u6709\u7684 ${remoteOnly} \u4E2A\uFF1B\u540C\u8DEF\u5F84\u7684 ${pre.commonCount} \u4E2A\u4E2D\u5185\u5BB9\u4E0D\u540C\u7684\u4EE5\u8FDC\u7AEF\u8986\u76D6\uFF1B\u672C\u5730\u72EC\u6709\u7684 ${localOnly} \u4E2A\u79FB\u9664\u3002\u88AB\u8986\u76D6\u6216\u79FB\u9664\u7684\u672C\u5730\u6587\u4EF6\u5148\u8FDB\u5165\u56DE\u6536\u7AD9\uFF08Obsidian \u7684 .trash \u6216\u7CFB\u7EDF\u56DE\u6536\u7AD9\uFF09\uFF0C\u56DE\u6536\u5931\u8D25\u5C31\u4FDD\u7559\u5E76\u505C\u6B62\uFF0C\u4E0D\u4F1A\u6C38\u4E45\u5220\u9664\u3002`
+        });
+        const btnA = optA.createEl("button", { text: "Restore This Device from Remote" });
+        btnA.onclick = () => void run(btnA, "Restore", async () => {
+          await bootstrapRemoteWins(this.ctx, pre, onProgress);
+          new import_obsidian7.Notice("Restored this device from remote ✓ (replaced local content is in the trash)");
+        });
+        const optC = contentEl.createDiv({ cls: "litesync-hunk" });
+        const unfinished = this.ctx.store.state.replaceJob;
+        const pendingJob = unfinished !== null && unfinished.bootstrapContext && unfinished.state !== "completed" && unfinished.state !== "abandoned";
+        const enabled = this.hooks.replaceRemoteEnabled?.() ?? false;
+        optC.createDiv({
+          cls: "litesync-hunk-label",
+          text: enabled ? "Replace Remote with Local (Advanced Recovery, High Risk)" : "Replace Remote with Local (Acceptance Stage, Off by Default)"
+        });
+        optC.createDiv({
+          cls: "litesync-history-meta",
+          text: enabled ? "The remote becomes a copy of this device: files that differ are overwritten by the local copy and files that only exist on the remote are deleted (deletions are recorded). A full diff preview is generated first, the original remote versions are saved as a restore point, and you are asked to type the vault name to confirm; other devices receive these changes on their next sync." : "This destructive operation is still in acceptance and its entry point is off by default (Settings → Advanced → Advanced Recovery can turn it on). You can look at a read-only diff preview now — it saves nothing and writes nothing."
+        });
+        const btnC = optC.createEl("button", {
+          text: pendingJob ? "View Unfinished Replace Jobs…" : enabled ? "Preview Replacing the Remote from Local…" : "Preview the Diff (Read-Only)…"
+        });
+        btnC.onclick = () => void this.openReplace(pre);
         break;
       }
     }
@@ -5807,8 +7932,8 @@ var BootstrapWizardModal = class extends import_obsidian6.Modal {
 };
 
 // src/bootstrap/first-sync-modal.ts
-var import_obsidian7 = require("obsidian");
-var FirstSyncModal = class extends import_obsidian7.Modal {
+var import_obsidian8 = require("obsidian");
+var FirstSyncModal = class extends import_obsidian8.Modal {
   constructor(app, choices) {
     super(app);
     this.choices = choices;
@@ -5819,11 +7944,11 @@ var FirstSyncModal = class extends import_obsidian7.Modal {
     contentEl.createEl("p", { text: "The server is working fine but has no content yet. Initialize the local vault to the remote now?" });
     contentEl.createEl("p", {
       cls: "litesync-history-meta",
-      text: "Initialization needs an end-to-end encryption (E2EE) password first — the first upload is ciphertext and the server never sees plaintext. If the password is lost the data cannot be recovered; keep it safe."
+      text: "Initialization needs a vault password (end-to-end encryption) first — the first upload is ciphertext and the server never sees plaintext. If the password is lost the data cannot be recovered; keep it safe."
     });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
     footer.createEl("button", { text: "Close" }).onclick = () => this.close();
-    footer.createEl("button", { text: "Set E2EE and sync now", cls: "mod-cta" }).onclick = () => {
+    footer.createEl("button", { text: "Set the Vault Password and Sync Now", cls: "mod-cta" }).onclick = () => {
       this.close();
       this.choices.withE2ee();
     };
@@ -5831,7 +7956,7 @@ var FirstSyncModal = class extends import_obsidian7.Modal {
 };
 
 // src/conflict-ui/conflict-view.ts
-var import_obsidian8 = require("obsidian");
+var import_obsidian9 = require("obsidian");
 
 // src/conflict-ui/conflict-actions.ts
 async function loadConflict(ctx, path) {
@@ -5935,7 +8060,7 @@ function listPendingConflicts(ctx) {
 }
 
 // src/conflict-ui/conflict-view.ts
-var ConflictListModal = class extends import_obsidian8.Modal {
+var ConflictListModal = class extends import_obsidian9.Modal {
   constructor(ctx) {
     super(ctx.app);
     this.ctx = ctx;
@@ -5961,7 +8086,7 @@ var ConflictListModal = class extends import_obsidian8.Modal {
         cls: "litesync-history-meta",
         text: `Found at ${new Date(pending.createdAt).toLocaleString()}`
       });
-      item.createEl("button", { text: "Process" });
+      item.createEl("button", { text: "Process", attr: { "aria-label": `\u5904\u7406 ${path} \u7684\u51B2\u7A81` } });
       item.onclick = () => {
         this.close();
         new ResolverModal(this.ctx, path).open();
@@ -5969,7 +8094,7 @@ var ConflictListModal = class extends import_obsidian8.Modal {
     }
   }
 };
-var ResolverModal = class extends import_obsidian8.Modal {
+var ResolverModal = class extends import_obsidian9.Modal {
   constructor(ctx, path) {
     super(ctx.app);
     this.ctx = ctx;
@@ -5978,9 +8103,34 @@ var ResolverModal = class extends import_obsidian8.Modal {
     /** 每个冲突段的当前选择文本（undefined = 未选择） */
     this.choices = {};
     this.manualEdit = false;
+    /** 已处理 X / N（UI 焕新 U5）：选择进度以文字公布，不只靠按钮的颜色。 */
+    this.progressEl = null;
+    this.progressTotal = 0;
+    this.saveBtn = null;
+    this.saveHint = null;
+    /** 保存请求进行中：按钮禁用，防重复提交。 */
+    this.saving = false;
     this.mergedTextarea = null;
     this.hunkEls = [];
     this.currentHunk = 0;
+    /**
+     * 逐处处理（UI 焕新 U5b，UX-08）：多于一处冲突时一次只显示一处，用「上一处 / 下一处」切换；
+     * 「显示全部冲突」回到上下堆叠的视图。只换显示方式，选择与合并结果不受影响。
+     */
+    this.focusMode = true;
+    this.positionEl = null;
+    this.prevBtn = null;
+    this.nextBtn = null;
+    this.modeBtn = null;
+    /** 已保存 / 已保留两个文件 / 冲突已自动消除：关闭时不再确认。 */
+    this.resolved = false;
+    /** 用户在确认框里选了「放弃并关闭」。 */
+    this.discardConfirmed = false;
+    /**
+     * 保存时远端或本机又变了（重新加载后对比换成最新内容）：用户刚才手工编辑的合并结果留在这里，
+     * 让他对照后决定是否沿用——绝不静默套用到新的对比上，也不随重新加载丢掉。
+     */
+    this.previousManualText = null;
   }
   async onOpen() {
     this.modalEl.addClass("mod-sync-resolver");
@@ -6010,8 +8160,9 @@ var ResolverModal = class extends import_obsidian8.Modal {
           this.loaded.localHash,
           this.loaded.remoteGeneration
         );
-        new import_obsidian8.Notice(`Conflict resolved automatically: ${this.path}`);
+        new import_obsidian9.Notice(`\u51B2\u7A81\u5DF2\u81EA\u52A8\u6D88\u9664\uFF1A${this.path}`);
         this.ctx.onConflictsChanged();
+        this.resolved = true;
         this.close();
         return;
       } catch {
@@ -6030,23 +8181,36 @@ var ResolverModal = class extends import_obsidian8.Modal {
         text: "The common ancestor version is no longer available, so the comparison is made whole between \"local\" and \"remote\"."
       });
     }
-    const panes = contentEl.createDiv({ cls: "litesync-resolver-panes" });
+    const phone = import_obsidian9.Platform.isPhone || (contentEl.ownerDocument.defaultView?.matchMedia?.("(max-width: 600px)").matches ?? false);
+    const conflicts = loaded.merge.conflicts;
+    const panes = createDiv({ cls: "litesync-resolver-panes" });
     const localPane = panes.createDiv({ cls: "litesync-resolver-pane" });
     localPane.createEl("h4", { text: "Local (this device)" });
     localPane.createEl("pre", { cls: "litesync-resolver-pre", text: loaded.localText });
     const remotePane = panes.createDiv({ cls: "litesync-resolver-pane" });
-    remotePane.createEl("h4", { text: `Remote (server rev ${loaded.remoteRevision}\uFF09` });
+    remotePane.createEl("h4", { text: `\u4E91\u7AEF\uFF08\u7248\u672C ${loaded.remoteRevision}\uFF09` });
     remotePane.createEl("pre", { cls: "litesync-resolver-pre", text: loaded.remoteText });
-    const hunksBox = contentEl.createDiv();
-    const conflicts = loaded.merge.conflicts;
-    const nav = contentEl.createDiv({ cls: "litesync-hunk-buttons" });
-    nav.createEl("button", { text: "Previous conflict" }).onclick = () => this.gotoHunk(this.currentHunk - 1);
-    nav.createEl("button", { text: "Next conflict" }).onclick = () => this.gotoHunk(this.currentHunk + 1);
+    const nav = createDiv({ cls: "litesync-hunk-nav" });
+    const hunksBox = createDiv({ cls: "litesync-hunks" });
+    this.prevBtn = nav.createEl("button", { text: "Previous" });
+    this.prevBtn.onclick = () => this.gotoHunk(this.currentHunk - 1);
+    this.nextBtn = nav.createEl("button", { text: "Next" });
+    this.nextBtn.onclick = () => this.gotoHunk(this.currentHunk + 1);
+    this.positionEl = nav.createSpan({ cls: "litesync-hunk-position" });
+    this.progressEl = nav.createSpan({ cls: "litesync-hunk-progress" });
+    this.progressEl.setAttr("role", "status");
+    this.progressTotal = conflicts.length;
     const autoResolved = loaded.merge.stats?.autoResolved ?? 0;
-    nav.createSpan({
-      cls: "litesync-history-meta",
-      text: `Total ${conflicts.length} conflicts` + (autoResolved > 0 ? ` (plus ${autoResolved} auto-merged by suggestion)` : "")
-    });
+    if (autoResolved > 0) nav.createSpan({ cls: "litesync-history-meta", text: `\u53E6\u6709 ${autoResolved} \u5904\u5DF2\u81EA\u52A8\u5408\u5E76` });
+    this.focusMode = conflicts.length > 1;
+    this.modeBtn = null;
+    if (conflicts.length > 1) {
+      this.modeBtn = nav.createEl("button", { cls: "litesync-hunk-mode" });
+      this.modeBtn.onclick = () => {
+        this.focusMode = !this.focusMode;
+        this.applyHunkVisibility();
+      };
+    }
     const suggestionAppliers = [];
     const suggestedCount = conflicts.filter((c) => c.suggestedText !== void 0).length;
     if (suggestedCount > 0) {
@@ -6057,14 +8221,14 @@ var ResolverModal = class extends import_obsidian8.Modal {
     conflicts.forEach((c, idx) => {
       const box = hunksBox.createDiv({ cls: "litesync-hunk" });
       this.hunkEls.push(box);
-      box.createDiv({ cls: "litesync-hunk-label", text: `Conflict #${idx + 1}` });
+      box.createDiv({ cls: "litesync-hunk-label", text: `\u7B2C ${idx + 1} / ${conflicts.length} conflicts` });
       if (c.baseText !== "" || c.localText === "" || c.remoteText === "") {
-        box.createDiv({ cls: "litesync-hunk-label", text: "BASE:" });
+        box.createDiv({ cls: "litesync-hunk-label", text: "Original content" });
         box.createDiv({ cls: "litesync-hunk-text", text: c.baseText || "(empty)" });
       }
-      box.createDiv({ cls: "litesync-hunk-label", text: "LOCAL:" });
+      box.createDiv({ cls: "litesync-hunk-label", text: "Local" });
       box.createDiv({ cls: "litesync-hunk-text litesync-hunk-local", text: c.localText || "(delete this hunk)" });
-      box.createDiv({ cls: "litesync-hunk-label", text: "REMOTE:" });
+      box.createDiv({ cls: "litesync-hunk-label", text: "Cloud" });
       box.createDiv({ cls: "litesync-hunk-text litesync-hunk-remote", text: c.remoteText || "(delete this hunk)" });
       let bSuggest = null;
       if (c.suggestedText !== void 0) {
@@ -6080,16 +8244,23 @@ var ResolverModal = class extends import_obsidian8.Modal {
       if (c.suggestedText !== void 0) {
         bSuggest = btns.createEl("button", { text: "Accept suggestion", cls: "mod-cta" });
       }
-      const bLocal = btns.createEl("button", { text: "Use local" });
-      const bRemote = btns.createEl("button", { text: "Use remote" });
-      const bBoth = btns.createEl("button", { text: "Use both" });
+      const bLocal = btns.createEl("button", { text: "Keep Local Hunk" });
+      const bRemote = btns.createEl("button", { text: "Keep Cloud Hunk" });
+      const bBoth = btns.createEl("button", { text: "Keep Both Hunks" });
+      for (const b of [bLocal, bRemote, bBoth]) b.setAttr("aria-pressed", "false");
+      if (bSuggest) bSuggest.setAttr("aria-pressed", "false");
       const allBtns = [bLocal, bRemote, bBoth, ...bSuggest ? [bSuggest] : []];
       const pick = (text, chosen) => {
         this.choices[c.id] = text;
         box.addClass("litesync-hunk-resolved");
-        for (const b of allBtns) b.removeClass("litesync-chosen");
+        for (const b of allBtns) {
+          b.removeClass("litesync-chosen");
+          b.setAttr("aria-pressed", "false");
+        }
         chosen.addClass("litesync-chosen");
+        chosen.setAttr("aria-pressed", "true");
         this.refreshMerged();
+        this.refreshProgress();
       };
       if (bSuggest) {
         const applySuggestion = () => pick(c.suggestedText, bSuggest);
@@ -6106,24 +8277,158 @@ ${c.remoteText}`,
         bBoth
       );
     });
-    const mergedBox = contentEl.createDiv({ cls: "litesync-resolver-merged" });
+    const mergedBox = createDiv({ cls: "litesync-resolver-merged" });
     mergedBox.createEl("h4", { text: "Merged result (editable)" });
     this.mergedTextarea = mergedBox.createEl("textarea");
-    this.mergedTextarea.placeholder = "Choose Use local / Use remote / Use both for each hunk, or edit the final content directly";
+    this.mergedTextarea.placeholder = "For each conflict choose \"Keep Local Hunk / Keep Cloud Hunk / Keep Both Hunks\", or edit the final content here directly";
     this.mergedTextarea.addEventListener("input", () => {
       this.manualEdit = true;
+      this.updateSaveState();
     });
+    const previousBox = this.previousManualText !== null ? this.renderPreviousManual() : null;
+    if (phone) {
+      if (previousBox) contentEl.appendChild(previousBox);
+      contentEl.appendChild(nav);
+      contentEl.appendChild(hunksBox);
+      this.renderTabs(contentEl, [
+        { label: "Local", panel: localPane },
+        { label: "Cloud", panel: remotePane },
+        { label: "Result", panel: mergedBox }
+      ]);
+    } else {
+      contentEl.appendChild(panes);
+      if (previousBox) contentEl.appendChild(previousBox);
+      contentEl.appendChild(nav);
+      contentEl.appendChild(hunksBox);
+      contentEl.appendChild(mergedBox);
+    }
     this.refreshMerged();
+    this.refreshProgress();
+    this.applyHunkVisibility();
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
-    const saveBtn = footer.createEl("button", { text: "Save merge", cls: "mod-cta" });
-    saveBtn.onclick = () => void this.save();
-    footer.createEl("button", { text: "Keep both (keep both versions)" }).onclick = () => void this.keepBoth();
+    this.saveHint = footer.createDiv({ cls: "litesync-history-meta litesync-resolver-hint" });
+    this.saveHint.setAttr("aria-live", "polite");
+    this.saveBtn = footer.createEl("button", { text: "Save Merge", cls: "mod-cta" });
+    this.saveBtn.onclick = () => void this.save();
+    const keepBoth = footer.createEl("button", { text: "Keep Both Files" });
+    keepBoth.setAttr("title", "Do not merge: the local version is saved as a new file and the cloud version keeps its original name");
+    keepBoth.onclick = () => void this.keepBoth();
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+    this.updateSaveState();
   }
   gotoHunk(idx) {
     if (this.hunkEls.length === 0) return;
     this.currentHunk = Math.max(0, Math.min(idx, this.hunkEls.length - 1));
-    this.hunkEls[this.currentHunk].scrollIntoView({ behavior: "smooth", block: "center" });
+    this.applyHunkVisibility();
+    if (!this.focusMode) this.hunkEls[this.currentHunk].scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  /** 逐处：只显示当前这一处（hidden 让其余几处也不进读屏与 Tab 顺序）；全部：都显示。 */
+  applyHunkVisibility() {
+    const n = this.hunkEls.length;
+    this.hunkEls.forEach((el, i) => {
+      el.hidden = this.focusMode && i !== this.currentHunk;
+    });
+    if (this.positionEl) this.positionEl.setText(n > 1 ? `\u7B2C ${this.currentHunk + 1} / ${n} \u5904` : "");
+    if (this.prevBtn) this.prevBtn.disabled = n <= 1 || this.currentHunk === 0;
+    if (this.nextBtn) this.nextBtn.disabled = n <= 1 || this.currentHunk === n - 1;
+    if (this.modeBtn) {
+      this.modeBtn.setText(this.focusMode ? "Show All Conflicts" : "Step Through");
+      this.modeBtn.setAttr("aria-pressed", this.focusMode ? "false" : "true");
+    }
+  }
+  /**
+   * 手机上的「本机 / 云端 / 结果」标签：只切换显示，不重建内容——合并结果里的手工编辑、
+   * 光标与撤销历史都留在同一个 textarea 里。左右方向键在标签之间移动（WAI-ARIA 标签页模式）。
+   */
+  renderTabs(parent, tabs) {
+    const id = `litesync-resolver-${++tabSeq}`;
+    const bar = parent.createDiv({ cls: "litesync-resolver-tabs", attr: { role: "tablist", "aria-label": "Compare" } });
+    const panels = parent.createDiv({ cls: "litesync-resolver-tabpanels" });
+    const buttons = [];
+    const select = (i, focus) => {
+      tabs.forEach((t, k) => {
+        const on = k === i;
+        buttons[k].setAttr("aria-selected", on ? "true" : "false");
+        buttons[k].tabIndex = on ? 0 : -1;
+        buttons[k].toggleClass("is-active", on);
+        t.panel.hidden = !on;
+      });
+      if (focus) buttons[i].focus();
+    };
+    tabs.forEach((t, i) => {
+      const btn = bar.createEl("button", {
+        text: t.label,
+        cls: "litesync-resolver-tab",
+        attr: { role: "tab", id: `${id}-tab-${i}`, "aria-controls": `${id}-panel-${i}` }
+      });
+      btn.onclick = () => select(i, false);
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          select((i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length, true);
+        }
+      });
+      buttons.push(btn);
+      t.panel.addClass("litesync-resolver-tabpanel");
+      t.panel.setAttrs({ role: "tabpanel", id: `${id}-panel-${i}`, "aria-labelledby": `${id}-tab-${i}` });
+      panels.appendChild(t.panel);
+    });
+    select(tabs.length - 1, false);
+  }
+  /** 上一次保存时远端 / 本机变了：把用户刚才手工编辑的合并结果原样留给他（只读），可以一键沿用。 */
+  renderPreviousManual() {
+    const box = createDiv({ cls: "litesync-resolver-previous" });
+    box.createEl("h4", { text: "The merged result you just edited" });
+    box.createDiv({
+      cls: "litesync-history-meta",
+      text: "The remote or this device changed again before you saved, so the comparison above now shows the latest content. Your edit is kept here: you can use it as it is after checking, or copy just the parts you need."
+    });
+    const prev = box.createEl("textarea", { cls: "litesync-resolver-previous-text" });
+    prev.value = this.previousManualText ?? "";
+    prev.readOnly = true;
+    const btn = box.createEl("button", { text: "Use as Merged Result" });
+    btn.onclick = () => {
+      if (!this.mergedTextarea || this.previousManualText === null) return;
+      this.mergedTextarea.value = this.previousManualText;
+      this.manualEdit = true;
+      this.updateSaveState();
+    };
+    return box;
+  }
+  /** 有没有关掉就会丢的东西：段落选择、手工编辑，或上一次保留下来的手工结果。 */
+  hasUnsavedWork() {
+    return Object.keys(this.choices).length > 0 || this.manualEdit || this.previousManualText !== null;
+  }
+  /**
+   * 关闭（Esc、右上角 ×、点遮罩、「取消」都走这里）：有没保存的选择或手工编辑时先确认，
+   * 默认按钮是「继续处理」。冲突本身无论如何都保留，之后可以再处理。
+   */
+  close() {
+    if (this.resolved || this.discardConfirmed || !this.hasUnsavedWork()) {
+      super.close();
+      return;
+    }
+    new DiscardChoicesModal(this.app, () => {
+      this.discardConfirmed = true;
+      this.close();
+    }).open();
+  }
+  refreshProgress() {
+    if (this.progressEl && this.progressTotal > 0) {
+      const done = Object.keys(this.choices).length;
+      this.progressEl.setText(`\u5DF2\u5904\u7406 ${Math.min(done, this.progressTotal)} / ${this.progressTotal} conflicts`);
+    }
+    this.updateSaveState();
+  }
+  /** 「保存合并」只在有完整结果时可用；不可用时就地说明原因（UI 焕新 U5，UX-08）。 */
+  updateSaveState() {
+    if (!this.saveBtn) return;
+    const ready = this.finalText() !== null;
+    this.saveBtn.disabled = !ready || this.saving;
+    if (this.saveHint) {
+      const left = this.loaded ? this.loaded.merge.conflicts.filter((c) => this.choices[c.id] === void 0).length : 0;
+      this.saveHint.setText(ready || this.saving ? "" : `\u8FD8\u6709 ${left} \u5904\u51B2\u7A81\u6CA1\u6709\u9009\u62E9\uFF1B\u4E5F\u53EF\u4EE5\u76F4\u63A5\u7F16\u8F91\u4E0A\u9762\u7684\u5408\u5E76\u7ED3\u679C\u3002`);
+    }
   }
   /** 根据当前选择重建合并预览（用户手动编辑后不再自动覆盖）。 */
   refreshMerged() {
@@ -6140,11 +8445,14 @@ ${c.remoteText}`,
     return assembleResolution(this.loaded.merge.segments, this.choices);
   }
   async save() {
+    if (this.saving) return;
     const text = this.finalText();
     if (text === null) {
-      new import_obsidian8.Notice("There are still unresolved hunks (or the merged result is empty)");
+      new import_obsidian9.Notice("Some conflicts have no choice yet: make a choice for each conflict, or edit the merged result directly");
       return;
     }
+    this.saving = true;
+    this.updateSaveState();
     try {
       const rev = await saveResolution(
         this.ctx,
@@ -6154,31 +8462,64 @@ ${c.remoteText}`,
         this.loaded.localHash,
         this.loaded.remoteGeneration
       );
-      new import_obsidian8.Notice(`Merge complete: ${this.path} \u2192 Revision ${rev}`);
+      new import_obsidian9.Notice(`\u5DF2\u4FDD\u5B58\u5408\u5E76\uFF1A${this.path}\uFF08\u7248\u672C ${rev}\uFF09`);
       this.ctx.onConflictsChanged();
+      this.previousManualText = null;
+      this.resolved = true;
       this.close();
     } catch (e) {
+      if (e instanceof ConflictError || e instanceof LocalChangedError) {
+        if (this.manualEdit && this.mergedTextarea) this.previousManualText = this.mergedTextarea.value;
+      }
       if (e instanceof ConflictError) {
-        new import_obsidian8.Notice("The remote changed again while being processed — the latest version was reloaded, please confirm the merge again");
+        new import_obsidian9.Notice("The remote changed again while being processed — the latest version was reloaded, please confirm the merge again");
         this.contentEl.setText("Reloading…");
         await this.reload();
       } else if (e instanceof LocalChangedError) {
-        new import_obsidian8.Notice("The local file was modified while being processed — reloaded, please confirm the merge again");
+        new import_obsidian9.Notice("The local file was modified while being processed — reloaded, please confirm the merge again");
         this.contentEl.setText("Reloading…");
         await this.reload();
       } else {
-        new import_obsidian8.Notice(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
+        new import_obsidian9.Notice(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
       }
+    } finally {
+      this.saving = false;
+      this.updateSaveState();
     }
   }
   async keepBoth() {
     try {
       await keepBothForConflict(this.ctx, this.path);
       this.ctx.onConflictsChanged();
+      this.resolved = true;
       this.close();
     } catch (e) {
-      new import_obsidian8.Notice(`Operation failed: ${e instanceof Error ? e.message : String(e)}`);
+      new import_obsidian9.Notice(`Operation failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+};
+var tabSeq = 0;
+var DiscardChoicesModal = class extends import_obsidian9.Modal {
+  constructor(app, onDiscard) {
+    super(app);
+    this.onDiscard = onDiscard;
+  }
+  onOpen() {
+    this.titleEl.setText("Abandon this round of resolution?");
+    this.contentEl.createEl("p", {
+      text: "If you close this, the choices you made and your edits to the merged result are lost. The conflicts themselves are kept and you can handle them later."
+    });
+    const footer = this.contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const keep = footer.createEl("button", { text: "Continue", cls: "mod-cta" });
+    keep.onclick = () => this.close();
+    footer.createEl("button", { text: "Abandon and Close", cls: "mod-warning" }).onclick = () => {
+      this.close();
+      this.onDiscard();
+    };
+    window.setTimeout(() => keep.focus(), 0);
+  }
+  onClose() {
+    this.contentEl.empty();
   }
 };
 
@@ -6187,6 +8528,15 @@ var VAULT_KEY_SECRET_ID = "litesync-vault-key";
 var API_TOKEN_SECRET_ID = "litesync-api-token";
 function keyIdOf(doc) {
   return doc.wrappedKey.slice(0, 24);
+}
+function trustBlobKeyId(blobJson) {
+  if (!blobJson) return null;
+  try {
+    const blob = JSON.parse(blobJson);
+    return blob.v === 1 && typeof blob.keyId === "string" ? blob.keyId : null;
+  } catch {
+    return null;
+  }
 }
 function trustAad(keyId) {
   return new TextEncoder().encode(`litesync/v1/device-trust:${keyId}`);
@@ -6232,12 +8582,19 @@ async function unwrapVmkForDevice(deviceKeyRaw, blobJson, expectedKeyId) {
   }
 }
 async function persistTrustedDevice(app, existingDeviceKeyB64, keyring) {
-  if (!keyring.doc || !keyring.unlocked) return null;
+  return persistTrustMaterial(app.secretStorage, existingDeviceKeyB64, keyring);
+}
+async function persistTrustMaterial(secrets, existingDeviceKeyB64, keyring) {
+  const doc = keyring.doc;
+  if (!doc || !keyring.unlocked) return null;
+  const session = keyring.generation;
+  const key = keyring.requireKey();
   const deviceKey = existingDeviceKeyB64 ? b64decode(existingDeviceKeyB64) : randomBytes(32);
-  const vmkRaw = await exportVmkRaw(keyring.requireKey());
+  const vmkRaw = await exportVmkRaw(key);
   try {
-    const blob = await wrapVmkForDevice(deviceKey, vmkRaw, keyIdOf(keyring.doc));
-    app.secretStorage.setSecret(VAULT_KEY_SECRET_ID, blob);
+    const blob = await wrapVmkForDevice(deviceKey, vmkRaw, keyIdOf(doc));
+    if (keyring.generation !== session || keyring.isDisposed) return null;
+    secrets.setSecret(VAULT_KEY_SECRET_ID, blob);
   } finally {
     vmkRaw.fill(0);
   }
@@ -6253,9 +8610,44 @@ function forgetTrustedDevice(app) {
   app.secretStorage.setSecret(VAULT_KEY_SECRET_ID, "");
 }
 
+// src/crypto/unlock-flow.ts
+var UNLOCK_STALE_MESSAGE = "This unlock was voided: the unlock window was closed, the vault was locked, or the vault or connection was switched during it. The key was not loaded — please unlock again.";
+function stale() {
+  return { ok: false, reason: "stale", message: UNLOCK_STALE_MESSAGE };
+}
+async function runUnlockFlow(deps, password, cancelled) {
+  const kr = deps.keyring;
+  const context = kr.contextGeneration;
+  const changed = () => cancelled() || kr.isDisposed || kr.contextGeneration !== context;
+  if (kr.doc === null) {
+    let doc;
+    try {
+      doc = await deps.fetchKeyDoc();
+    } catch (e) {
+      if (changed()) return stale();
+      return { ok: false, reason: "offline", message: `Cannot connect to the server: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    if (changed()) return stale();
+    if (doc === null) return { ok: false, reason: "no-e2ee", message: "The server has not enabled end-to-end encryption" };
+    if (kr.doc === null) {
+      kr.setDoc(doc);
+      await deps.storeKeyDoc(doc);
+      if (changed()) return stale();
+    }
+  }
+  const r = await kr.unlock(password, { cancelled });
+  if (r === "stale") return stale();
+  if (r === "no-doc") return { ok: false, reason: "no-e2ee", message: "The server has not enabled end-to-end encryption" };
+  if (r === "wrong-password") return { ok: false, reason: "wrong-password", message: "Wrong password" };
+  const session = kr.generation;
+  await deps.afterUnlocked?.();
+  if (kr.generation !== session || kr.isDisposed || kr.contextGeneration !== context) return stale();
+  return { ok: true };
+}
+
 // src/crypto/meta-modals.ts
-var import_obsidian9 = require("obsidian");
-var ConfirmMetaEncryptionModal = class extends import_obsidian9.Modal {
+var import_obsidian10 = require("obsidian");
+var ConfirmMetaEncryptionModal = class extends import_obsidian10.Modal {
   constructor(app, allowIrreversibleErase, onConfirm) {
     super(app);
     this.allowIrreversibleErase = allowIrreversibleErase;
@@ -6296,7 +8688,7 @@ var ConfirmMetaEncryptionModal = class extends import_obsidian9.Modal {
 };
 
 // src/history/history-view.ts
-var import_obsidian10 = require("obsidian");
+var import_obsidian11 = require("obsidian");
 var ACTION_LABEL = {
   upsert: "Modify",
   delete: "Delete",
@@ -6311,7 +8703,7 @@ function formatSize(size) {
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
-var HistoryModal = class extends import_obsidian10.Modal {
+var HistoryModal = class extends import_obsidian11.Modal {
   constructor(ctx, path) {
     super(ctx.app);
     this.ctx = ctx;
@@ -6335,12 +8727,16 @@ var HistoryModal = class extends import_obsidian10.Modal {
       return;
     }
     const current = this.ctx.store.get(this.path);
-    const list = this.contentEl.createDiv({ cls: "litesync-history-list" });
+    this.contentEl.createDiv({
+      cls: "litesync-history-meta",
+      text: "Restoring does not delete any version: the selected old content is saved as a new version and the current content stays in the history, so it can be restored again."
+    });
+    const list = this.contentEl.createDiv({ cls: "litesync-history-list", attr: { role: "list" } });
     for (const v of versions) {
-      const row = list.createDiv({ cls: "litesync-history-row" });
+      const row = list.createDiv({ cls: "litesync-history-row", attr: { role: "listitem" } });
       const info = row.createDiv({ cls: "litesync-history-info" });
       const title = info.createDiv();
-      title.createSpan({ cls: "litesync-rev", text: `Revision ${v.revision}` });
+      title.createSpan({ cls: "litesync-rev", text: `\u7248\u672C ${v.revision}` });
       title.createSpan({
         cls: `litesync-badge litesync-badge-${v.action}`,
         text: ACTION_LABEL[v.action] ?? v.action
@@ -6350,13 +8746,19 @@ var HistoryModal = class extends import_obsidian10.Modal {
       }
       info.createDiv({
         cls: "litesync-history-meta",
-        text: `${formatTime(v.createdAt)}` + (v.deviceId ? ` \xB7 ${v.deviceId.slice(0, 12)}` : "") + (v.action !== "delete" ? ` \xB7 ${formatSize(v.size)}` : "")
+        text: `${formatTime(v.createdAt)}` + (v.deviceId ? ` \xB7 \u8BBE\u5907 ${v.deviceId.slice(0, 12)}` : "") + (v.action !== "delete" ? ` \xB7 ${formatSize(v.size)}` : "")
       });
       if (v.action !== "delete") {
         const btns = row.createDiv({ cls: "litesync-history-actions" });
-        btns.createEl("button", { text: "Compare" }).onclick = () => void this.compare(v);
-        btns.createEl("button", { text: "Restore" }).onclick = () => void this.restore(v);
-        btns.createEl("button", { text: "Save a copy" }).onclick = () => void this.saveCopy(v);
+        btns.createEl("button", { text: "Compare", attr: { "aria-label": `\u5BF9\u6BD4\u7248\u672C ${v.revision} \u4E0E\u5F53\u524D\u5185\u5BB9` } }).onclick = () => void this.compare(v);
+        btns.createEl("button", {
+          text: "Restore",
+          attr: {
+            "aria-label": `\u6062\u590D\u5230\u7248\u672C ${v.revision}`,
+            title: "Save this version's content as a new version; the current content stays in the history"
+          }
+        }).onclick = () => void this.restore(v);
+        btns.createEl("button", { text: "Save a copy", attr: { "aria-label": `\u628A\u7248\u672C ${v.revision} \u53E6\u5B58\u4E3A\u4E00\u4E2A\u65B0\u6587\u4EF6` } }).onclick = () => void this.saveCopy(v);
       }
     }
   }
@@ -6365,7 +8767,7 @@ var HistoryModal = class extends import_obsidian10.Modal {
       const dl = await versionPlain(this.ctx, this.path, v.revision);
       const old = decodeUtf8Strict(dl.plain);
       if (old === null) {
-        new import_obsidian10.Notice("Binary files do not support text comparison");
+        new import_obsidian11.Notice("Binary files do not support text comparison");
         return;
       }
       const adapter = this.ctx.app.vault.adapter;
@@ -6373,16 +8775,16 @@ var HistoryModal = class extends import_obsidian10.Modal {
       if (await adapter.stat(this.path)) {
         const cur = decodeUtf8Strict(await adapter.readBinary(this.path));
         if (cur === null) {
-          new import_obsidian10.Notice("The current file is binary and cannot be compared as text");
+          new import_obsidian11.Notice("The current file is binary and cannot be compared as text");
           return;
         }
         currentText = cur;
       }
       new DiffModal(this.ctx, this.path, v.revision, old, currentText).open();
     } catch (e) {
-      if (e instanceof NotFoundError) new import_obsidian10.Notice("That version's content has been cleaned up by the server");
-      else if (e instanceof DiffTooLargeError) new import_obsidian10.Notice("The file differences are too large to compare");
-      else new import_obsidian10.Notice(`Comparison failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof NotFoundError) new import_obsidian11.Notice("That version's content has been cleaned up by the server");
+      else if (e instanceof DiffTooLargeError) new import_obsidian11.Notice("The file differences are too large to compare");
+      else new import_obsidian11.Notice(`Comparison failed: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   /**
@@ -6395,7 +8797,7 @@ var HistoryModal = class extends import_obsidian10.Modal {
       const dl = await versionPlain(this.ctx, this.path, v.revision);
       const tracked = this.ctx.store.get(this.path);
       if (tracked && tracked.hash === dl.plainHash) {
-        new import_obsidian10.Notice("That version matches the current content — no restore needed");
+        new import_obsidian11.Notice("That version matches the current content — no restore needed");
         return;
       }
       const out = await uploadFromPlain(
@@ -6411,7 +8813,7 @@ var HistoryModal = class extends import_obsidian10.Modal {
       const curHash = cur ? await sha256Hex(await adapter.readBinary(this.path)) : null;
       if (!await writeIfLocalUnchanged(this.ctx, this.path, dl.plain, curHash, dl.mtime)) {
         const copy = await this.writeSideCopy(dl.plain, v.revision);
-        new import_obsidian10.Notice(`The local file was modified during the restore, so revision ${v.revision} saved as ${copy}`);
+        new import_obsidian11.Notice(`\u672C\u5730\u6587\u4EF6\u5728\u6062\u590D\u671F\u95F4\u88AB\u4FEE\u6539\uFF0C\u5DF2\u628A\u7248\u672C ${v.revision} saved as ${copy}`);
         this.close();
         return;
       }
@@ -6428,15 +8830,15 @@ var HistoryModal = class extends import_obsidian10.Modal {
         serverPseudonym: out.serverPseudonym
       });
       await this.ctx.store.save();
-      new import_obsidian10.Notice(`Restored revision ${v.revision} → new revision ${out.revision}`);
+      new import_obsidian11.Notice(`\u5DF2\u6062\u590D\u5230\u7248\u672C ${v.revision}\uFF08\u4FDD\u5B58\u4E3A\u65B0\u7248\u672C ${out.revision}\uFF09`);
       this.close();
     } catch (e) {
       if (e instanceof ConflictError) {
-        new import_obsidian10.Notice("The local vault and the server are out of sync — run \"Sync Now\" before restoring");
+        new import_obsidian11.Notice("The local vault and the server are out of sync — run \"Sync Now\" before restoring");
       } else if (e instanceof NotFoundError) {
-        new import_obsidian10.Notice("That version's content has been cleaned up by the server and cannot be restored");
+        new import_obsidian11.Notice("That version's content has been cleaned up by the server and cannot be restored");
       } else {
-        new import_obsidian10.Notice(`Restore failed: ${e instanceof Error ? e.message : String(e)}`);
+        new import_obsidian11.Notice(`Restore failed: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
   }
@@ -6445,10 +8847,10 @@ var HistoryModal = class extends import_obsidian10.Modal {
       requireSyncSafe(this.ctx, "Save a Copy of the History Version");
       const dl = await versionPlain(this.ctx, this.path, v.revision);
       const copyPath = await this.writeSideCopy(dl.plain, v.revision);
-      new import_obsidian10.Notice(`Saved a copy as ${copyPath}`);
+      new import_obsidian11.Notice(`Saved a copy as ${copyPath}`);
     } catch (e) {
-      if (e instanceof NotFoundError) new import_obsidian10.Notice("That version's content has been cleaned up by the server");
-      else new import_obsidian10.Notice(`Failed to save a copy: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof NotFoundError) new import_obsidian11.Notice("That version's content has been cleaned up by the server");
+      else new import_obsidian11.Notice(`Failed to save a copy: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   /**
@@ -6470,7 +8872,7 @@ var HistoryModal = class extends import_obsidian10.Modal {
     }
   }
 };
-var DiffModal = class extends import_obsidian10.Modal {
+var DiffModal = class extends import_obsidian11.Modal {
   constructor(ctx, path, revision, oldText, newText) {
     super(ctx.app);
     this.path = path;
@@ -6479,7 +8881,7 @@ var DiffModal = class extends import_obsidian10.Modal {
     this.newText = newText;
   }
   onOpen() {
-    this.titleEl.setText(`Revision ${this.revision} vs current — ${this.path}`);
+    this.titleEl.setText(`\u7248\u672C ${this.revision} \u4E0E\u5F53\u524D\u5185\u5BB9\u5BF9\u6BD4 \u2014 ${this.path}`);
     this.contentEl.addClass("litesync-diff");
     let lines;
     try {
@@ -6488,6 +8890,10 @@ var DiffModal = class extends import_obsidian10.Modal {
       this.contentEl.setText("The file differences are too large to compare");
       return;
     }
+    this.contentEl.createDiv({
+      cls: "litesync-history-meta",
+      text: `\u300C- \u300D\u5F00\u5934\u7684\u884C\u53EA\u5728\u7248\u672C ${this.revision} \u91CC\uFF0C\u300C+ \u300D\u5F00\u5934\u7684\u884C\u53EA\u5728\u5F53\u524D\u5185\u5BB9\u91CC\u3002`
+    });
     const box = this.contentEl.createEl("pre", { cls: "litesync-diff-box" });
     let same = 0;
     for (const line of lines) {
@@ -6502,14 +8908,16 @@ var DiffModal = class extends import_obsidian10.Modal {
 };
 
 // src/pairing/device-list-modal.ts
-var import_obsidian11 = require("obsidian");
-var DeviceListModal = class extends import_obsidian11.Modal {
-  constructor(app, client) {
+var import_obsidian12 = require("obsidian");
+var DeviceListModal = class extends import_obsidian12.Modal {
+  constructor(app, client, manageUrl, openUrl) {
     super(app);
     this.client = client;
+    this.manageUrl = manageUrl;
+    this.openUrl = openUrl;
   }
   onOpen() {
-    this.titleEl.setText("Registered devices");
+    this.titleEl.setText("Connected Devices");
     this.contentEl.setText("Loading…");
     void this.render();
   }
@@ -6519,36 +8927,51 @@ var DeviceListModal = class extends import_obsidian11.Modal {
       const devices = await this.client.listDevices();
       contentEl.empty();
       if (devices.length === 0) {
-        contentEl.setText("No device credential yet (the first sync will issue one for this device)");
-        return;
+        contentEl.createEl("p", { text: "No device credential yet (the first sync will issue one for this device)." });
+      } else {
+        const list = contentEl.createDiv({ cls: "litesync-device-list" });
+        for (const d of devices) {
+          const item = list.createDiv({ cls: "litesync-device-item" });
+          item.createDiv({
+            cls: "litesync-device-name",
+            text: `${d.name || "Unnamed Device"}${d.current ? " (this device)" : ""}${d.revoked ? " · Revoked" : ""}`
+          });
+          item.createDiv({
+            cls: "litesync-history-meta",
+            text: `\u8FDE\u63A5\u4E8E ${new Date(d.createdAt * 1e3).toLocaleDateString()}` + (d.lastSeenAt > 0 ? ` \xB7 \u6700\u8FD1\u6D3B\u52A8 ${new Date(d.lastSeenAt * 1e3).toLocaleString()}` : "")
+          });
+          const tech = item.createEl("details", { cls: "litesync-device-tech" });
+          tech.createEl("summary", { text: "Technical Details" });
+          tech.createDiv({ cls: "litesync-history-meta", text: `\u8BBE\u5907 ID ${d.id} · Scope ${d.scopes}` });
+        }
       }
-      const list = contentEl.createDiv({ cls: "litesync-conflict-list" });
-      for (const d of devices) {
-        const item = list.createDiv({ cls: "litesync-conflict-item" });
-        const info = item.createDiv();
-        info.createDiv({
-          text: `${d.revoked ? "\u26D4 " : "\u25CF "}${d.name || d.id}${d.current ? " (this device)" : ""}`
-        });
-        info.createDiv({
-          cls: "litesync-history-meta",
-          text: `ID ${d.id} · Scope ${d.scopes} · Registered ${new Date(d.createdAt * 1e3).toLocaleDateString()}` + (d.lastSeenAt > 0 ? ` · Last active ${new Date(d.lastSeenAt * 1e3).toLocaleString()}` : "") + (d.revoked ? " · Revoked" : "")
-        });
-      }
-      contentEl.createDiv({
-        cls: "litesync-history-meta",
-        text: 'Revoking a device needs the server root Token (by design: a stolen device must not be able to revoke other devices).\nRun this on the server: curl -X DELETE -H "Authorization: Bearer ***" <ServerURL>/api/v1/devices/<DEVICE_ID>'
-      });
+      this.renderManage(contentEl);
     } catch (e) {
       contentEl.setText(`Failed to load: ${e instanceof Error ? e.message : String(e)}`);
+      this.renderManage(contentEl);
+    }
+  }
+  renderManage(el) {
+    const box = el.createDiv({ cls: "litesync-device-manage" });
+    new import_obsidian12.Setting(box).setName("Revoke a Device on the Web").setDesc("Sign in to the LiteSync web app → \"Account & Devices\" → \"Authorized devices\". A revoked device loses sync access the next time it connects; the files it already downloaded are not deleted remotely.").addButton((b) => {
+      b.setButtonText("Manage Devices on the Web").setCta();
+      if (!this.manageUrl) b.setDisabled(true);
+      b.onClick(() => this.manageUrl && this.openUrl(this.manageUrl));
+    });
+    if (this.manageUrl) {
+      const url = box.createEl("p", { cls: "litesync-history-meta litesync-selectable", text: this.manageUrl });
+      url.setAttr("title", "If it does not open, copy this address into your browser");
+    } else {
+      box.createEl("p", { cls: "litesync-history-meta", text: "The current server address cannot be used for the web app (it needs https://, except for local debugging addresses). Check the server address in settings." });
     }
   }
 };
 
 // src/pairing/import-handler.ts
-var import_obsidian13 = require("obsidian");
+var import_obsidian14 = require("obsidian");
 
 // src/pairing/pairing.ts
-var import_obsidian12 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 var PAIRING_AAD = "litesync/v1/pairing";
 function aadBytes() {
   return new TextEncoder().encode(PAIRING_AAD);
@@ -6625,7 +9048,7 @@ function isLoopbackHost(host) {
   return h === "localhost" || h === "::1" || h === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
 }
 async function consumePairing(serverUrl, id) {
-  const res = await (0, import_obsidian12.requestUrl)({
+  const res = await (0, import_obsidian13.requestUrl)({
     url: `${serverUrl.replace(/\/+$/, "")}/pair/${encodeURIComponent(id)}/consume`,
     method: "POST",
     throw: false
@@ -6636,118 +9059,538 @@ async function consumePairing(serverUrl, id) {
   return typeof body.ciphertext === "string" ? body.ciphertext : null;
 }
 
+// src/pairing/pairing-v2.ts
+var SERVER_PAIRING_V2 = "pairing-v2-redeem";
+var KNOWN_PAIRING_CAPABILITIES = ["vault-bound-pairing", "redeem-v2"];
+var ISSUED_CAPABILITIES = ["vault-bound-pairing", "redeem-v2"];
+var PENDING_REDEEM_SECRET_ID = "litesync-pending-redeem";
+var REDEEM_REPLAY_WINDOW_MS = 10 * 60 * 1e3;
+function originOf(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopbackHost(u.hostname))) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+function unknownCapabilities(config) {
+  return (config.requiredCapabilities ?? []).filter((c) => !KNOWN_PAIRING_CAPABILITIES.includes(c));
+}
+function validateConfig(config, link) {
+  const declared = originOf(config.serverUrl);
+  const actual = originOf(link.serverUrl);
+  if (declared === null) return { ok: false, reason: "The server address in the config package is invalid or is not https://" };
+  if (actual === null || declared !== actual) {
+    return { ok: false, reason: `\u94FE\u63A5\u6240\u5728\u670D\u52A1\u5668\uFF08${link.serverUrl}\uFF09\u4E0E\u914D\u7F6E\u5305\u58F0\u660E\u7684\u670D\u52A1\u5668\uFF08${config.serverUrl}\uFF09\u4E0D\u4E00\u81F4\uFF0C\u5DF2\u62D2\u7EDD\u5BFC\u5165` };
+  }
+  const unknown = unknownCapabilities(config);
+  if (unknown.length > 0) {
+    return { ok: false, reason: `\u8FD9\u4E2A\u8FDE\u63A5\u94FE\u63A5\u9700\u8981\u66F4\u65B0\u7248\u672C\u7684 LiteSync \u63D2\u4EF6\uFF08\u672A\u77E5\u80FD\u529B\uFF1A${unknown.join("\u3001")}\uFF09\u3002\u8BF7\u5148\u5347\u7EA7\u63D2\u4EF6\u3002` };
+  }
+  if (config.v === 2 && !config.enrollmentSecret) return { ok: false, reason: "The config package is missing the one-time registration credential" };
+  if (config.v === 1 && !config.apiToken) return { ok: false, reason: "The config package is missing its credential field" };
+  if (config.selectedVault && (typeof config.selectedVault.vaultId !== "string" || !config.selectedVault.vaultId)) {
+    return { ok: false, reason: "The target vault information in the config package is incomplete" };
+  }
+  return { ok: true };
+}
+function completeAnchor(t) {
+  return t !== void 0 && t.mode === "verified_transfer" && typeof t.repoEpoch === "string" && t.repoEpoch !== "" && typeof t.checkpointHash === "string" && typeof t.headSequence === "number" && t.headSequence >= 0 && typeof t.devicePublicKeys === "object" && t.devicePublicKeys !== null && Object.keys(t.devicePublicKeys).length > 0;
+}
+function describeTrust(config) {
+  const t = config.trust;
+  if (completeAnchor(t)) {
+    if (!t.checkpointHash) {
+      return "Inherits the issuing device's signed device list (there were no signed checkpoints at issue time): checkpoints published later are checked one by one, but this cannot prove that the server has not rolled back to a state from before the issue";
+    }
+    return `\u7EE7\u627F\u53D1\u884C\u8BBE\u5907\u5DF2\u9A8C\u8BC1\u7684\u68C0\u67E5\u70B9\uFF08\u4F4D\u7F6E ${t.headSequence}\uFF09\uFF1A\u63A5\u5165\u4E4B\u524D\u4F1A\u6838\u5BF9\u670D\u52A1\u5668\u7ED9\u51FA\u7684\u4ED3\u5E93\u72B6\u6001\u4E0D\u65E9\u4E8E\u5B83\u3001\u68C0\u67E5\u70B9\u94FE\u80FD\u63A5\u4E0A\uFF1B\u6838\u5BF9\u4E0D\u901A\u8FC7\u4F1A\u505C\u6B62\u63A5\u5165\u5E76\u63D0\u793A\u91CD\u65B0\u914D\u5BF9`;
+  }
+  if (t?.mode === "new_vault_genesis") return "New vault: this device starts building trust from this vault's first state";
+  return "First trust: this device inherits no verified checkpoint and will trust the vault state the server currently provides";
+}
+async function openPairingLink(t, link) {
+  const env = await t.fetchEnvelope(link.serverUrl, link.id);
+  if (env.kind === "unsupported") return { kind: "legacy-server", link };
+  if (env.kind === "gone") return { kind: "gone", code: env.code };
+  const config = await decryptWithLink(link, env.ciphertext);
+  if (config === null) return { kind: "invalid", reason: "Failed to decrypt the connection link (the link is incomplete or the data was tampered with)" };
+  const v = validateConfig(config, link);
+  if (!v.ok) return { kind: "invalid", reason: v.reason };
+  return { kind: "ready", link, config, expiresAt: env.expiresAt };
+}
+async function decryptWithLink(link, ciphertext) {
+  let secret;
+  try {
+    secret = b64urlDecode(link.secretB64url);
+  } catch {
+    return null;
+  }
+  try {
+    return await decryptPairingConfig(secret, ciphertext);
+  } finally {
+    secret.fill(0);
+  }
+}
+async function openLegacyLink(t, link) {
+  const ciphertext = await t.consumeLegacy(link.serverUrl, link.id);
+  if (ciphertext === null) return { kind: "gone" };
+  const config = await decryptWithLink(link, ciphertext);
+  if (config === null) return { kind: "invalid", reason: "Failed to decrypt the pairing package (key mismatch or tampered data)" };
+  const v = validateConfig(config, link);
+  if (!v.ok) return { kind: "invalid", reason: v.reason };
+  return { kind: "ready", config };
+}
+function loadPendingRedeem(secrets) {
+  const raw = secrets.getSecret(PENDING_REDEEM_SECRET_ID);
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw);
+    if (typeof p.exchangeId !== "string" || typeof p.serverUrl !== "string" || !p.config) return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+function clearPendingRedeem(secrets) {
+  secrets.setSecret(PENDING_REDEEM_SECRET_ID, "");
+}
+function newExchangeId() {
+  const raw = new Uint8Array(16);
+  crypto.getRandomValues(raw);
+  let out = "";
+  for (const b of raw) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+function redeemErrorText(code) {
+  switch (code) {
+    case "PAIRING_EXPIRED":
+      return "The connection link has expired. Generate a new one on the web app or the original device.";
+    case "PAIRING_USED":
+      return "This connection link has already been used (each link connects one device). Please generate a new one.";
+    case "PAIRING_REVOKED":
+      return "This connection link was revoked by its issuer. Please generate a new one.";
+    case "VAULT_MISMATCH":
+      return "The connection link does not match the target vault — stopped (the link was not consumed). Please generate a new one.";
+    case "ACCOUNT_DISABLED":
+      return "This account has been disabled and cannot connect new devices.";
+    case "CLIENT_UPGRADE_REQUIRED":
+      return "The server requires a newer version of the LiteSync plugin.";
+    case "MISMATCH_RESPONSE":
+      return "The vault returned by the server does not match the one in the connection link — this credential was refused (no configuration was written).";
+    case "MALFORMED_RESPONSE":
+      return "The server's response format is invalid — stopped.";
+    default:
+      return "The connection link is invalid or no longer valid. Please generate a new one.";
+  }
+}
+async function redeemPairing(t, secrets, input) {
+  const { link, config } = input;
+  const secret = config.enrollmentSecret;
+  const expectedVaultId = config.selectedVault?.vaultId ?? "";
+  if (!secret) return { kind: "failed", code: "INVALID", message: "The config package is missing the one-time registration credential" };
+  const prior = loadPendingRedeem(secrets);
+  const resumable = prior !== null && prior.pairId === link.id && prior.serverUrl === link.serverUrl;
+  const pending = resumable ? prior : {
+    serverUrl: link.serverUrl,
+    pairId: link.id,
+    exchangeId: newExchangeId(),
+    startedAt: input.now,
+    deviceName: input.deviceName,
+    config
+  };
+  if (!resumable) secrets.setSecret(PENDING_REDEEM_SECRET_ID, JSON.stringify(pending));
+  const r = await t.redeem(link.serverUrl, {
+    enrollmentSecret: secret,
+    exchangeId: pending.exchangeId,
+    expectedVaultId,
+    device: { name: pending.deviceName, platform: input.platform, clientVersion: input.clientVersion }
+  });
+  if (r.kind === "network") return { kind: "retry", message: r.message };
+  if (r.kind === "rejected") {
+    clearPendingRedeem(secrets);
+    return { kind: "failed", code: r.code, message: redeemErrorText(r.code) };
+  }
+  const sel = config.selectedVault;
+  if (sel && (r.vaultId !== sel.vaultId || sel.vaultIdentity && r.vaultIdentity && r.vaultIdentity !== sel.vaultIdentity)) {
+    clearPendingRedeem(secrets);
+    return { kind: "failed", code: "MISMATCH_RESPONSE", message: redeemErrorText("MISMATCH_RESPONSE") };
+  }
+  return {
+    kind: "ok",
+    credential: r.deviceCredential,
+    deviceId: r.deviceId,
+    vaultId: r.vaultId,
+    vaultIdentity: r.vaultIdentity,
+    config
+  };
+}
+function buildIssuedConfig(input) {
+  const a = input.anchor;
+  const verified = a !== null && !!input.currentRepoEpoch && a.repoEpoch === input.currentRepoEpoch && Object.keys(a.devicePublicKeys).length > 0;
+  return {
+    v: 2,
+    serverUrl: input.serverUrl,
+    enrollmentSecret: input.enrollmentSecret,
+    syncIntervalSeconds: input.sync.syncIntervalSeconds,
+    syncObsidian: input.sync.syncObsidian,
+    ignorePatterns: input.sync.ignorePatterns,
+    selectedVault: { ...input.vault },
+    accountLabel: input.accountLabel,
+    protocolVersion: input.protocolVersion,
+    requiredCapabilities: [...ISSUED_CAPABILITIES],
+    trust: verified ? {
+      mode: "verified_transfer",
+      repoEpoch: a.repoEpoch,
+      checkpointHash: a.checkpointHash,
+      headSequence: a.headSequence,
+      devicePublicKeys: { ...a.devicePublicKeys }
+    } : { mode: "first_trust" }
+  };
+}
+function anchorFromConfig(config) {
+  const t = config.trust;
+  if (!completeAnchor(t)) return null;
+  return {
+    repoEpoch: t.repoEpoch,
+    checkpointHash: t.checkpointHash,
+    headSequence: t.headSequence,
+    devicePublicKeys: { ...t.devicePublicKeys }
+  };
+}
+
 // src/pairing/import-handler.ts
 function registerImportHandler(plugin) {
   plugin.registerObsidianProtocolHandler("litesync-import", (params) => {
     void handleImportParams(plugin, params.server, params.id, params.secret);
   });
 }
+function normalizeServer(server) {
+  try {
+    const u = new URL(server.trim());
+    if (u.protocol === "https:" || u.protocol === "http:" && isLoopbackHost(u.hostname)) return u.origin;
+    return null;
+  } catch {
+    return null;
+  }
+}
 async function handleImportParams(plugin, server, id, secretB64url) {
-  if (!server || !id || !secretB64url || !/^https?:\/\//i.test(server)) {
-    new import_obsidian13.Notice("The pairing link is incomplete or corrupted — regenerate it on the original device");
+  const serverUrl = server ? normalizeServer(server) : null;
+  if (!serverUrl || !id || !secretB64url) {
+    new import_obsidian14.Notice("The connection link is incomplete, corrupted, or not an https:// address. Please generate a new one on the web app or the original device.");
     return;
   }
-  const ok = await confirmImport(plugin.app, server);
+  const link = { serverUrl, id, secretB64url };
+  const transport = plugin.pairingTransport();
+  let opened;
+  try {
+    opened = await openPairingLink(transport, link);
+  } catch (e) {
+    new import_obsidian14.Notice(`Cannot connect to the server: ${e instanceof Error ? e.message : String(e)}`);
+    return;
+  }
+  switch (opened.kind) {
+    case "ready":
+      if (opened.config.v === 1) {
+        if (await confirmV1(plugin.app, serverUrl)) await applyLegacyConfig(plugin, opened.config, null);
+        return;
+      }
+      new ImportConfirmModal(plugin, link, opened.config, opened.expiresAt).open();
+      return;
+    case "legacy-server":
+      await importFromLegacyServer(plugin, link);
+      return;
+    case "gone":
+      if (opened.code === "NOT_FOUND") {
+        await importFromLegacyServer(plugin, link);
+        return;
+      }
+      new import_obsidian14.Notice(redeemErrorText(opened.code));
+      return;
+    case "invalid":
+      new import_obsidian14.Notice(opened.reason, 1e4);
+      return;
+  }
+}
+async function importFromLegacyServer(plugin, link) {
+  const ok = await confirmLegacyServer(plugin.app, link.serverUrl);
   if (!ok) return;
   try {
-    const ciphertext = await consumePairing(server, id);
-    if (ciphertext === null) {
-      new import_obsidian13.Notice("The pairing package does not exist, has expired, or has already been used — regenerate it on the original device");
+    const r = await openLegacyLink(plugin.pairingTransport(), link);
+    if (r.kind === "gone") {
+      new import_obsidian14.Notice("The connection link does not exist, has expired, or has already been used — please generate a new one");
       return;
     }
-    const secret = b64urlDecode(secretB64url);
-    const config = await decryptPairingConfig(secret, ciphertext);
-    secret.fill(0);
-    if (config === null) {
-      new import_obsidian13.Notice("Failed to decrypt the pairing package (key mismatch or tampered data)");
+    if (r.kind === "invalid") {
+      new import_obsidian14.Notice(r.reason, 1e4);
       return;
     }
-    await applyPairingConfig(plugin, config);
-    new import_obsidian13.Notice("LiteSync config imported ✓ now finish joining this device");
-    plugin.openBootstrapWizard();
+    if (r.config.v === 1) {
+      if (await confirmV1(plugin.app, link.serverUrl)) await applyLegacyConfig(plugin, r.config, null);
+      return;
+    }
+    const cred = await plugin.pairingTransport().enrollLegacy(link.serverUrl, r.config.enrollmentSecret, plugin.deviceNameForEnrollment());
+    await applyLegacyConfig(plugin, r.config, cred.deviceToken);
   } catch (e) {
-    new import_obsidian13.Notice(`Import failed: ${e instanceof Error ? e.message : String(e)}`);
+    new import_obsidian14.Notice(`Import failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
-async function applyPairingConfig(plugin, config) {
-  const url = config.serverUrl.trim().replace(/\/+$/, "");
-  if (/^http:\/\//i.test(url) && !isLoopbackHost(new URL(url).hostname)) {
-    throw new Error("The Server URL in the pairing config uses a non-local http:// address — import refused (the token would be exposed in plaintext)");
+async function applyLegacyConfig(plugin, config, deviceToken) {
+  const token = deviceToken ?? config.apiToken;
+  if (!token) {
+    new import_obsidian14.Notice("The pairing package is missing its credential field");
+    return;
   }
-  plugin.settings.serverUrl = url;
-  if (typeof config.syncIntervalSeconds === "number") {
-    plugin.settings.syncIntervalSeconds = config.syncIntervalSeconds;
-  }
-  if (typeof config.syncObsidian === "boolean") plugin.settings.syncObsidian = config.syncObsidian;
-  if (typeof config.ignorePatterns === "string") plugin.settings.ignorePatterns = config.ignorePatterns;
-  if (config.v === 2 && config.enrollmentSecret) {
-    const cred = await enrollDevice(url, config.enrollmentSecret, plugin.settings.deviceName || "New device");
-    await plugin.setApiToken(cred.deviceToken);
-  } else if (config.apiToken) {
-    await plugin.setApiToken(config.apiToken);
-  } else {
-    throw new Error("The pairing package is missing its credential field");
-  }
-  await plugin.saveSettings();
-  plugin.applySettings();
-  plugin.resetBootstrapState();
+  await plugin.applyPairingConfig(config, token, null);
+  new import_obsidian14.Notice("LiteSync config imported ✓ now finish joining this device");
+  plugin.openBootstrapWizard();
 }
-var PasteLinkModal = class extends import_obsidian13.Modal {
+async function finishRedeem(plugin, outcome) {
+  await plugin.applyPairingConfig(outcome.config, outcome.credential, {
+    vaultId: outcome.vaultId,
+    vaultIdentity: outcome.vaultIdentity ?? outcome.config.selectedVault?.vaultIdentity ?? "",
+    anchor: anchorFromConfig(outcome.config)
+  });
+  clearPendingRedeem(plugin.app.secretStorage);
+  new import_obsidian14.Notice("Device connected ✓ next enter the vault password and choose how to sync first");
+  plugin.openBootstrapWizard({ linkVaultId: outcome.config.selectedVault ? outcome.vaultId : void 0 });
+}
+function minutesLeft(expiresAt, now) {
+  if (!expiresAt) return "Expires Soon";
+  const ms = (expiresAt < 1e12 ? expiresAt * 1e3 : expiresAt) - now;
+  if (ms <= 0) return "Expired";
+  const m = Math.ceil(ms / 6e4);
+  return `\u7EA6 ${m} \u5206\u949F\u5185\u6709\u6548`;
+}
+var ImportConfirmModal = class extends import_obsidian14.Modal {
+  constructor(plugin, link, config, expiresAt) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.link = link;
+    this.config = config;
+    this.expiresAt = expiresAt;
+    this.busy = false;
+  }
+  onOpen() {
+    this.titleEl.setText("Review Connection Details");
+    const { contentEl } = this;
+    const vault = this.config.selectedVault;
+    contentEl.createEl("p", { text: "Confirm this is the vault you want to connect to:" });
+    const table = contentEl.createDiv({ cls: "litesync-confirm-table" });
+    const row = (k, v) => {
+      table.createDiv({ text: k });
+      table.createDiv({ text: v });
+    };
+    row("Server", this.link.serverUrl);
+    row("Account", this.config.accountLabel || "(not provided)");
+    row("vault", vault ? `\u300C${vault.displayName || "Unnamed Vault"}\u300D\uFF08${vault.vaultId}\uFF09` : "(not provided)");
+    row("Trust Mode", describeTrust(this.config));
+    row("Expires", minutesLeft(this.expiresAt, Date.now()));
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "After you confirm, the server issues this device its own credential that can only access this vault. The link carries no vault password and no long-lived Token; the next step is for you to enter the vault password on this device. Only continue if this is a link you just generated yourself."
+    });
+    if (this.plugin.configured) {
+      contentEl.createEl("p", {
+        cls: "litesync-history-meta",
+        text: "This Obsidian vault is currently connected to a vault: continuing pauses the current sync and connects to the vault above instead (local notes are kept, the old sync records are discarded, and you pick how to sync first again)."
+      });
+    }
+    const errEl = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const btn = footer.createEl("button", { text: "Confirm and Connect", cls: "mod-cta" });
+    footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+    btn.onclick = () => void this.redeem(btn, errEl);
+  }
+  async redeem(btn, errEl) {
+    if (this.busy) return;
+    this.busy = true;
+    btn.disabled = true;
+    btn.setText("Connecting…");
+    try {
+      const outcome = await redeemPairing(this.plugin.pairingTransport(), this.plugin.app.secretStorage, {
+        link: this.link,
+        config: this.config,
+        deviceName: this.plugin.deviceNameForEnrollment(),
+        platform: clientPlatform(),
+        clientVersion: PLUGIN_VERSION,
+        now: Date.now()
+      });
+      if (outcome.kind === "ok") {
+        this.close();
+        await finishRedeem(this.plugin, outcome);
+        return;
+      }
+      if (outcome.kind === "retry") {
+        errEl.setText(
+          `\u7F51\u7EDC\u4E2D\u65AD\uFF08${outcome.message}\uFF09\u3002\u53EF\u4EE5\u91CD\u8BD5\uFF1A\u4F1A\u4F7F\u7528\u540C\u4E00\u4E2A\u5151\u6362\u7F16\u53F7\uFF0C\u670D\u52A1\u5668\u82E5\u5DF2\u7B7E\u53D1\u51ED\u636E\u4F1A\u539F\u6837\u8FD4\u56DE\uFF0C\u4E0D\u4F1A\u91CD\u590D\u521B\u5EFA\u8BBE\u5907\u3002`
+        );
+        btn.setText("Retry");
+        return;
+      }
+      errEl.setText(outcome.message);
+      btn.setText("Confirm and Connect");
+    } catch (e) {
+      errEl.setText(`Connection failed: ${e instanceof Error ? e.message : String(e)}`);
+      btn.setText("Retry");
+    } finally {
+      this.busy = false;
+      btn.disabled = false;
+    }
+  }
+};
+async function resumePendingRedeem(plugin) {
+  const pending = loadPendingRedeem(plugin.app.secretStorage);
+  if (!pending) return;
+  if (Date.now() - pending.startedAt > REDEEM_REPLAY_WINDOW_MS) {
+    clearPendingRedeem(plugin.app.secretStorage);
+    new import_obsidian14.Notice("The last unfinished device connection took more than 10 minutes and has been voided. Please generate a new connection link on the web app or the original device.", 1e4);
+    return;
+  }
+  new ResumeRedeemModal(plugin, pending).open();
+}
+var ResumeRedeemModal = class extends import_obsidian14.Modal {
+  constructor(plugin, pending) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.pending = pending;
+    this.busy = false;
+  }
+  onOpen() {
+    this.titleEl.setText("Continue the Device Connection");
+    const { contentEl } = this;
+    const vault = this.pending.config.selectedVault;
+    contentEl.createEl("p", {
+      text: `\u4E0A\u6B21\u8FDE\u63A5${vault ? `\u300C${vault.displayName || vault.vaultId}\u300D` : "vault"}\u65F6\u6CA1\u6709\u6536\u5230\u670D\u52A1\u5668\u7684\u54CD\u5E94\u3002\u670D\u52A1\u5668\u53EF\u80FD\u5DF2\u7ECF\u4E3A\u672C\u8BBE\u5907\u7B7E\u53D1\u4E86\u51ED\u636E\uFF1A\u7528\u540C\u4E00\u4E2A\u5151\u6362\u7F16\u53F7\u7EE7\u7EED\u5373\u53EF\u53D6\u56DE\uFF0C\u4E0D\u4F1A\u91CD\u590D\u521B\u5EFA\u8BBE\u5907\u3002`
+    });
+    const errEl = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const btn = footer.createEl("button", { text: "Continue", cls: "mod-cta" });
+    footer.createEl("button", { text: "Abandon" }).onclick = () => {
+      clearPendingRedeem(this.plugin.app.secretStorage);
+      this.close();
+    };
+    btn.onclick = () => {
+      if (this.busy) return;
+      this.busy = true;
+      btn.disabled = true;
+      void (async () => {
+        try {
+          const link = { serverUrl: this.pending.serverUrl, id: this.pending.pairId, secretB64url: "" };
+          const outcome = await redeemPairing(this.plugin.pairingTransport(), this.plugin.app.secretStorage, {
+            link,
+            config: this.pending.config,
+            deviceName: this.pending.deviceName,
+            platform: clientPlatform(),
+            clientVersion: PLUGIN_VERSION,
+            now: Date.now()
+          });
+          if (outcome.kind === "ok") {
+            this.close();
+            await finishRedeem(this.plugin, outcome);
+            return;
+          }
+          errEl.setText(outcome.kind === "retry" ? `\u4ECD\u7136\u65E0\u6CD5\u8FDE\u63A5\u670D\u52A1\u5668\uFF08${outcome.message}\uFF09\uFF0C\u7A0D\u540E\u518D\u8BD5\u3002` : outcome.message);
+          if (outcome.kind === "failed") btn.remove();
+        } finally {
+          this.busy = false;
+          btn.disabled = false;
+        }
+      })();
+    };
+  }
+};
+var PasteLinkModal = class extends import_obsidian14.Modal {
   constructor(app, plugin) {
     super(app);
     this.plugin = plugin;
   }
   onOpen() {
-    this.titleEl.setText("Import Pairing Link");
+    this.titleEl.setText("Paste Connection Link");
     const { contentEl } = this;
-    contentEl.createEl("p", { text: "Paste the pairing link generated on the original device under \"Add New Device\":" });
+    contentEl.createEl("p", {
+      text: "Paste the connection link you got from \"Connect Obsidian\" on the LiteSync web app or \"Connect New Device\" on another device:"
+    });
     const input = contentEl.createEl("input", {
       type: "text",
       cls: "litesync-modal-input",
       placeholder: "https://sync.example.com/p/\u2026#secret=\u2026"
+    });
+    input.setAttribute("autocomplete", "off");
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "On a phone: scan the code with the system camera to open the web app, then tap \"Open in Obsidian\". If nothing happens, make sure LiteSync is installed and enabled in Obsidian's Settings → Community plugins, or copy the full link and paste it here. The link expires quickly and can only be used once — generate a new one when it expires."
     });
     const errEl = contentEl.createDiv({ cls: "litesync-history-meta" });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
     const submit = () => {
       const parsed = parsePairUrl(input.value);
       if (!parsed) {
-        errEl.setText("The link format is wrong (it needs to be a complete link containing /p/{id}#secret=…)");
+        errEl.setText("The link format is wrong (it needs to be a complete https:// link containing /p/{id}#secret=…)");
         return;
       }
       this.close();
       void handleImportParams(this.plugin, parsed.serverUrl, parsed.id, parsed.secretB64url);
     };
-    footer.createEl("button", { text: "Import", cls: "mod-cta" }).onclick = submit;
+    footer.createEl("button", { text: "Continue", cls: "mod-cta" }).onclick = submit;
     footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") submit();
+      if (e.key === "Enter") {
+        input.blur();
+        submit();
+      }
     });
     window.setTimeout(() => input.focus(), 50);
   }
 };
-function confirmImport(app, server) {
+function confirmLegacyServer(app, server) {
   return new Promise((resolve) => {
-    new ConfirmImportModal(app, server, resolve).open();
+    new ConfirmChoiceModal(
+      app,
+      "Import LiteSync Config",
+      [
+        "The sync configuration will be imported from this server:",
+        server,
+        "This server is an older version: it cannot show and verify the target vault before the import, and the link is consumed when you click \"Import\". Only continue if this is a link you just generated yourself. The current device's server configuration will be replaced."
+      ],
+      "Import",
+      resolve
+    ).open();
   });
 }
-var ConfirmImportModal = class extends import_obsidian13.Modal {
-  constructor(app, server, resolve) {
+function confirmV1(app, server) {
+  return new Promise((resolve) => {
+    new ConfirmChoiceModal(
+      app,
+      "Legacy Pairing Package (Restricted Compatibility Import)",
+      [
+        `\u8FD9\u662F\u65E7\u7248\u672C\u63D2\u4EF6\u751F\u6210\u7684\u914D\u5BF9\u5305\uFF0C\u91CC\u9762\u542B\u6709\u6765\u81EA ${server} \u7684\u957F\u671F\u8D26\u6237 Token\u3002`,
+        "New versions no longer generate these packages: a long-lived Token stays valid forever once it leaks with a link. Only continue if you are sure the link came from your own device and was not forwarded; after the import the first sync swaps it for this device's own credential. Prefer generating a new connection link from the web app or a newer plugin."
+      ],
+      "I Understand the Risk, Import",
+      resolve
+    ).open();
+  });
+}
+var ConfirmChoiceModal = class extends import_obsidian14.Modal {
+  constructor(app, title, paragraphs, okText, resolve) {
     super(app);
-    this.server = server;
+    this.title = title;
+    this.paragraphs = paragraphs;
+    this.okText = okText;
     this.resolve = resolve;
     this.decided = false;
   }
   onOpen() {
-    this.titleEl.setText("Import LiteSync Config");
+    this.titleEl.setText(this.title);
     const { contentEl } = this;
-    contentEl.createEl("p", { text: "The sync configuration (Server URL, API Token and sync settings) will be imported from this server:" });
-    contentEl.createEl("p").createEl("strong", { text: this.server });
-    contentEl.createEl("p", {
-      cls: "litesync-history-meta",
-      text: "Only continue if this is a pairing link you generated yourself on another device. The current device's server configuration will be replaced."
+    this.paragraphs.forEach((p, i) => {
+      const el = contentEl.createEl("p", i === 0 ? {} : { cls: i === 1 ? "" : "litesync-history-meta" });
+      if (i === 1) el.createEl("strong", { text: p });
+      else el.setText(p);
     });
     const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
-    footer.createEl("button", { text: "Import", cls: "mod-cta" }).onclick = () => {
+    footer.createEl("button", { text: this.okText, cls: "mod-cta" }).onclick = () => {
       this.decided = true;
       this.close();
       this.resolve(true);
@@ -6759,8 +9602,67 @@ var ConfirmImportModal = class extends import_obsidian13.Modal {
   }
 };
 
+// src/onboarding.ts
+var import_obsidian15 = require("obsidian");
+function websiteUrl(serverUrl) {
+  const raw = serverUrl.trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    const loopback = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/i.test(u.hostname);
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) return null;
+    const path = u.pathname.endsWith("/") ? u.pathname : `${u.pathname}/`;
+    return `${u.origin}${path}`;
+  } catch {
+    return null;
+  }
+}
+function deviceManageUrl(serverUrl) {
+  const site = websiteUrl(serverUrl);
+  return site ? `${site}#/me` : null;
+}
+var OpenWebsiteModal = class extends import_obsidian15.Modal {
+  constructor(app, openUrl) {
+    super(app);
+    this.openUrl = openUrl;
+  }
+  onOpen() {
+    this.titleEl.setText("Open the LiteSync Web App");
+    const { contentEl } = this;
+    contentEl.createEl("p", {
+      text: "Enter the address of the LiteSync server you use (for example https://sync.example.com). On the web app you can register or sign in, create an encrypted vault, then click \"Connect Obsidian\" to get a connection link."
+    });
+    const input = contentEl.createEl("input", {
+      type: "url",
+      cls: "litesync-modal-input",
+      placeholder: "https://sync.example.com"
+    });
+    input.setAttribute("autocomplete", "url");
+    const errEl = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const go = () => {
+      const url = websiteUrl(input.value);
+      if (!url) {
+        errEl.setText("The address must start with https:// (http://localhost is fine for local debugging)");
+        return;
+      }
+      this.close();
+      this.openUrl(url);
+    };
+    footer.createEl("button", { text: "Open", cls: "mod-cta" }).onclick = go;
+    footer.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        input.blur();
+        go();
+      }
+    });
+    window.setTimeout(() => input.focus(), 50);
+  }
+};
+
 // src/pairing/pairing-modal.ts
-var import_obsidian14 = require("obsidian");
+var import_obsidian16 = require("obsidian");
 
 // node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode = function(typeNumber, errorCorrectionLevel) {
@@ -8397,68 +11299,142 @@ var qrcode_default = qrcode;
 var stringToBytes = qrcode.stringToBytes;
 
 // src/pairing/pairing-modal.ts
-var AddDeviceModal = class extends import_obsidian14.Modal {
-  constructor(app, client, settings) {
+var AddDeviceModal = class extends import_obsidian16.Modal {
+  constructor(app, client, settings, trust) {
     super(app);
     this.client = client;
     this.settings = settings;
+    this.trust = trust;
     this.pairingId = null;
+    this.v2 = false;
     this.consumedOrRevoked = false;
+    this.timer = null;
   }
   onOpen() {
-    this.titleEl.setText("Add New Device");
-    this.contentEl.createDiv({ text: "Generating the pairing package…", cls: "litesync-history-meta" });
+    this.titleEl.setText("Connect New Device");
+    this.contentEl.createDiv({ text: "Generating the Connection Link…", cls: "litesync-history-meta" });
     void this.createAndRender();
   }
   onClose() {
+    if (this.timer !== null) window.clearInterval(this.timer);
     if (this.pairingId && !this.consumedOrRevoked) {
       const id = this.pairingId;
       this.consumedOrRevoked = true;
-      void this.client.deletePairing(id).catch(() => void 0);
+      const revoke = this.v2 ? this.client.deletePairingV2(id) : this.client.deletePairing(id);
+      void revoke.catch(() => void 0);
     }
   }
   async createAndRender() {
     const { contentEl } = this;
     try {
-      const secret = newPairSecret();
-      const enrollment = await this.client.createEnrollment(900);
-      const config = {
-        v: 2,
-        serverUrl: this.settings.serverUrl,
-        enrollmentSecret: enrollment.secret,
-        syncIntervalSeconds: this.settings.syncIntervalSeconds,
-        syncObsidian: this.settings.syncObsidian,
-        ignorePatterns: this.settings.ignorePatterns
-      };
-      const ciphertext = await encryptPairingConfig(secret, config);
-      const { id } = await this.client.createPairing(ciphertext, 300);
-      this.pairingId = id;
-      const url = buildPairUrl(this.settings.serverUrl, id, secret);
-      secret.fill(0);
-      contentEl.empty();
-      contentEl.createEl("p", {
-        text: "Scan the code with the camera on the new device (or open the link), then import the config in Obsidian as prompted."
-      });
-      this.renderQr(contentEl, url);
-      const input = contentEl.createEl("input", { type: "text", value: url, cls: "litesync-modal-input" });
-      input.readOnly = true;
-      input.onclick = () => input.select();
-      const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
-      footer.createEl("button", { text: "Copy Link", cls: "mod-cta" }).onclick = () => {
-        void navigator.clipboard.writeText(url).then(() => new import_obsidian14.Notice("Pairing link copied"));
-      };
-      contentEl.createDiv({
-        cls: "litesync-history-meta",
-        text: "The link is valid for 5 minutes and can be used only once; the config package is already encrypted on this device and the server stores only ciphertext. Closing this window voids it."
-      });
-      contentEl.createDiv({
-        cls: "litesync-history-meta",
-        text: "Security note: the pairing package contains only a one-time registration credential; the new device gets its own dedicated credential (which can be revoked separately). The E2EE password is NOT included — enter it once by hand on the new device."
-      });
+      const info = await this.client.info();
+      if (hasCapability(info, SERVER_PAIRING_V2)) {
+        await this.createV2();
+      } else {
+        await this.createLegacy();
+      }
     } catch (e) {
       contentEl.empty();
       contentEl.createEl("p", {
-        text: `Failed to generate the pairing package: ${e instanceof Error ? e.message : String(e)} (the server needs 0.8.0+)`
+        text: `\u751F\u6210\u8FDE\u63A5\u94FE\u63A5\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`
+      });
+    }
+  }
+  /** v2：当前仓库的一次性 grant + 可核对的配对包。 */
+  async createV2() {
+    const vaults = await this.client.listVaults();
+    const cur = vaults.find((v) => v.current);
+    if (!cur) throw new Error("This device has not joined a remote vault yet — please finish joining first");
+    const grant = await this.client.createPairingGrant(cur.id);
+    const t = this.trust();
+    const config = buildIssuedConfig({
+      serverUrl: this.settings.serverUrl,
+      enrollmentSecret: grant.enrollmentSecret,
+      vault: { ...grant.vault, displayName: grant.vault.displayName || cur.name },
+      accountLabel: grant.accountLabel,
+      protocolVersion: PLUGIN_PROTOCOL_VERSION,
+      sync: {
+        syncIntervalSeconds: this.settings.syncIntervalSeconds,
+        syncObsidian: this.settings.syncObsidian,
+        ignorePatterns: this.settings.ignorePatterns
+      },
+      anchor: t.bootstrapReady ? t.anchor : null,
+      currentRepoEpoch: t.repoEpoch
+    });
+    const secret = newPairSecret();
+    const ciphertext = await encryptPairingConfig(secret, config);
+    const { pairId, expiresAt } = await this.client.createPairingV2(grant.grantId, ciphertext);
+    this.pairingId = pairId;
+    this.v2 = true;
+    const url = buildPairUrl(this.settings.serverUrl, pairId, secret);
+    secret.fill(0);
+    this.render(url, config, expiresAt || grant.expiresAt);
+  }
+  /** 旧服务端（< 0.20）：原有的 enrollment + 配对包流程。 */
+  async createLegacy() {
+    const secret = newPairSecret();
+    const enrollment = await this.client.createEnrollment(900);
+    const config = {
+      v: 2,
+      serverUrl: this.settings.serverUrl,
+      enrollmentSecret: enrollment.secret,
+      syncIntervalSeconds: this.settings.syncIntervalSeconds,
+      syncObsidian: this.settings.syncObsidian,
+      ignorePatterns: this.settings.ignorePatterns
+    };
+    const ciphertext = await encryptPairingConfig(secret, config);
+    const { id, expiresAt } = await this.client.createPairing(ciphertext, 300);
+    this.pairingId = id;
+    const url = buildPairUrl(this.settings.serverUrl, id, secret);
+    secret.fill(0);
+    this.render(url, null, expiresAt);
+  }
+  render(url, v2config, expiresAt) {
+    const { contentEl } = this;
+    contentEl.empty();
+    if (v2config?.selectedVault) {
+      const table = contentEl.createDiv({ cls: "litesync-confirm-table" });
+      const row = (k, v) => {
+        table.createDiv({ text: k });
+        table.createDiv({ text: v });
+      };
+      row("vault", `\u300C${v2config.selectedVault.displayName || "Unnamed Vault"}\u300D`);
+      if (v2config.accountLabel) row("Account", v2config.accountLabel);
+      row("Trust Mode", describeTrust(v2config));
+    }
+    contentEl.createEl("p", {
+      text: "On the new device, scan the code with the system camera (or open the link) and follow the prompts in Obsidian to verify the vault and connect."
+    });
+    this.renderQr(contentEl, url);
+    const input = contentEl.createEl("input", { type: "text", value: url, cls: "litesync-modal-input" });
+    input.readOnly = true;
+    input.onclick = () => input.select();
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    footer.createEl("button", { text: "Copy Link", cls: "mod-cta" }).onclick = () => {
+      void navigator.clipboard.writeText(url).then(() => new import_obsidian16.Notice("Connection Link Copied"));
+    };
+    const ttlEl = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const expiresMs = expiresAt > 0 ? expiresAt < 1e12 ? expiresAt * 1e3 : expiresAt : 0;
+    const tick = () => {
+      if (!expiresMs) {
+        ttlEl.setText("The link expires quickly and can only be used once; closing this window voids it.");
+        return;
+      }
+      const left = Math.max(0, Math.round((expiresMs - Date.now()) / 1e3));
+      ttlEl.setText(
+        left > 0 ? `\u94FE\u63A5 ${Math.floor(left / 60)} \u5206 ${left % 60} \u79D2\u540E\u8FC7\u671F\uFF0C\u53EA\u80FD\u4F7F\u7528\u4E00\u6B21\uFF1B\u5173\u95ED\u672C\u7A97\u53E3\u5373\u4F5C\u5E9F\u3002` : "The link has expired: close the window and generate a new one."
+      );
+    };
+    tick();
+    this.timer = window.setInterval(tick, 1e3);
+    contentEl.createDiv({
+      cls: "litesync-history-meta",
+      text: "Security note: the link carries only a one-time registration credential (the config package is already encrypted on this device and the server stores only ciphertext). The new device gets its own credential that can only access this vault and can be revoked separately; the vault password is not sent with the link and must be entered once on the new device."
+    });
+    if (!v2config) {
+      contentEl.createDiv({
+        cls: "litesync-history-meta",
+        text: "The server is an older version: new devices cannot verify the target vault before importing. Upgrade the server to get \"verify first, then connect\" and resumable transfers."
       });
     }
   }
@@ -8491,7 +11467,92 @@ var AddDeviceModal = class extends import_obsidian14.Modal {
 };
 
 // src/settings.ts
-var import_obsidian15 = require("obsidian");
+var import_obsidian17 = require("obsidian");
+
+// src/status-summary.ts
+function statusBarLabel(s) {
+  const tip = (fallback) => `LiteSync\uFF1A${s.detail ?? fallback}`;
+  if (s.conflicts > 0 && s.status !== "syncing" && s.status !== "locked") {
+    return { text: `! ${s.conflicts} \u4E2A\u51B2\u7A81`, tip: `LiteSync\uFF1A${s.conflicts} \u4E2A\u51B2\u7A81\u5F85\u5904\u7406\uFF0C\u70B9\u51FB\u67E5\u770B` };
+  }
+  switch (s.status) {
+    case "syncing":
+      return { text: "↻ Syncing", tip: tip("Syncing") };
+    case "synced":
+      return { text: "✓ Synced", tip: tip("Synced") };
+    case "conflict":
+      return { text: "! Conflicts", tip: tip("Conflicts to Resolve") };
+    case "locked":
+      return { text: "🔒 Locked", tip: "LiteSync: the vault is locked and sync is paused; local notes can still be read and edited. Click to unlock" };
+    case "offline":
+      if (s.credentialRejected) return { text: "× Reconnect Needed", tip: tip("This device's authorization has expired — please reconnect") };
+      if (!s.online) return { text: "× Offline", tip: tip("No network connection — it will retry automatically when you are back online") };
+      return { text: "× Sync Paused", tip: tip("Sync Paused") };
+    default:
+      return { text: "LiteSync", tip: s.detail ? tip("") : "LiteSync" };
+  }
+}
+function relativeTime(at, now) {
+  const s = Math.max(0, Math.round((now - at) / 1e3));
+  if (s < 60) return "Just Now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} \u5206\u949F\u524D`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} \u5C0F\u65F6\u524D`;
+  return new Date(at).toLocaleString();
+}
+function primaryAction(s) {
+  if (!s.configured) return { kind: "connect", label: "Connect Vault" };
+  if (s.credentialRejected) return { kind: "reconnect", label: "Reconnect" };
+  if (!s.bootstrapReady) return { kind: "finish-setup", label: "Finish Joining" };
+  if (s.e2ee === "locked") return { kind: "unlock", label: "Unlock Vault" };
+  return { kind: "sync-now", label: s.syncing ? "Syncing…" : "Sync Now" };
+}
+function summarizeStatus(s) {
+  const lines = [];
+  lines.push({
+    label: "vault",
+    value: !s.configured ? "Not Connected" : !s.bootstrapReady ? "The server is configured — waiting for you to finish joining" : s.vaultName === null ? "Connected" : `\u5DF2\u8FDE\u63A5\u300C${s.vaultName || "Default Vault"}\u300D`,
+    tone: !s.configured ? "muted" : s.bootstrapReady ? "ok" : "warn"
+  });
+  lines.push({
+    label: "Device Authorization",
+    value: !s.configured ? "Not Authorized" : s.credentialRejected ? "Expired (the credential was revoked or replaced) — please reconnect" : "Authorized",
+    tone: !s.configured ? "muted" : s.credentialRejected ? "error" : "ok"
+  });
+  const e2eeUnknown = !s.bootstrapReady && s.e2ee === "disabled";
+  lines.push({
+    label: "Vault Unlock",
+    value: e2eeUnknown ? s.configured ? "Confirm when you finish joining (an encrypted vault needs the vault password)" : "Shown After Connecting a Vault" : s.e2ee === "disabled" ? "End-to-end encryption not enabled (the server can read the content)" : s.e2ee === "locked" ? "Locked · sync paused, pending changes are kept on this device" : "Unlocked",
+    tone: e2eeUnknown ? "muted" : s.e2ee === "unlocked" ? "ok" : "warn"
+  });
+  lines.push({ label: "Key Storage", value: s.keyPolicyText, tone: s.migrationPending ? "warn" : "muted" });
+  const lastOk = s.lastSyncAt > 0 ? `\uFF08\u4E0A\u6B21\u6210\u529F\uFF1A${relativeTime(s.lastSyncAt, s.now)}\uFF09` : "";
+  lines.push({
+    label: "Last Sync",
+    value: s.retryNotice ? s.retryNotice + lastOk : s.syncIssue ? `\u672A\u5B8C\u6210\uFF1A${s.syncIssue}${lastOk}` : s.lastSyncAt > 0 ? relativeTime(s.lastSyncAt, s.now) : "Not Synced Yet This Session",
+    tone: s.retryNotice || s.syncIssue ? "warn" : "muted"
+  });
+  if (s.autoSync === false) {
+    lines.push({ label: "Auto Sync", value: "Off — sync only happens when you run \"Sync Now\"", tone: "muted" });
+  }
+  if (s.recoveryPending) {
+    lines.push({
+      label: "Pending Restore",
+      value: "There is an unfinished \"Replace Remote with Local\" job: continue, abandon or roll it back under \"Advanced & Diagnostics › Advanced Recovery\"",
+      tone: "warn"
+    });
+  }
+  lines.push({
+    label: "Conflicts",
+    value: s.conflicts > 0 ? `${s.conflicts} \u4E2A\u5F85\u5904\u7406` : "None",
+    tone: s.conflicts > 0 ? "warn" : "muted"
+  });
+  const secondary = [];
+  if (s.migrationPending) secondary.push({ kind: "migrate", label: "Finish Key Migration" });
+  if (s.conflicts > 0) secondary.push({ kind: "conflicts", label: "Resolve Conflicts" });
+  return { lines, primary: primaryAction(s), secondary };
+}
 
 // src/utils/timing.ts
 var DEFAULT_BATCH_SECONDS = 300;
@@ -8517,6 +11578,20 @@ function timingDisclosure(windowSec, mtimeGranularitySec) {
 }
 
 // src/settings.ts
+var MOBILE_INTERVAL_OPTIONS = { "60": "Every 60 Seconds", "120": "Every 2 Minutes", "300": "Every 5 Minutes", "0": "Turn Off Scheduled Checks" };
+var DESKTOP_INTERVAL_OPTIONS = {
+  "15": "Every 15 Seconds",
+  "30": "Every 30 Seconds",
+  "60": "Every 60 Seconds",
+  "120": "Every 2 Minutes",
+  "300": "Every 5 Minutes",
+  "0": "Turn Off Scheduled Checks"
+};
+function syncSummary(autoSync, intervalSeconds) {
+  if (!autoSync) return "Manual Sync Only";
+  if (intervalSeconds <= 0) return "Automatic · No Scheduled Cloud Checks";
+  return `\u81EA\u52A8 \xB7 ${DESKTOP_INTERVAL_OPTIONS[String(intervalSeconds)] ?? `\u6BCF ${intervalSeconds} \u79D2`}`;
+}
 var DEFAULT_SETTINGS = {
   serverUrl: "",
   apiToken: "",
@@ -8528,9 +11603,12 @@ var DEFAULT_SETTINGS = {
   ignorePatterns: ".trash/**\n.DS_Store\nThumbs.db",
   vaultChoice: "",
   debug: false,
-  trustDevice: true,
+  // 0.20：新安装默认严格会话解锁（ADR-013）
+  trustDevice: false,
   deviceKeyB64: "",
   experimentalMetaEncryption: false,
+  // 0.20.1 阶段保护：完整替换远端的执行入口默认关闭（验收阶段）
+  replaceRemoteEnabled: false,
   allowIrreversibleMetaErase: false,
   padObjectSizes: false,
   padPathPrefixes: "",
@@ -8538,286 +11616,682 @@ var DEFAULT_SETTINGS = {
   timingBatchSeconds: DEFAULT_BATCH_SECONDS,
   mtimeGranularitySeconds: DEFAULT_MTIME_GRANULARITY_SECONDS
 };
-var SyncSettingTab = class extends import_obsidian15.PluginSettingTab {
+var SyncSettingTab = class extends import_obsidian17.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
+    /** 状态卡这一项（每次渲染时记下）：插件状态变化时就地重绘它，不碰页面上的其他控件。 */
+    this.statusCard = null;
+    /** 最近一次取设置定义时的页面结构签名（见 shape()）；变了就要整页重绘。 */
+    this.renderedShape = null;
+    /** 用户正在设置页的输入框里输入时推迟的整页重绘：焦点离开输入框后补上。 */
+    this.rebuildDeferred = false;
+    this.stateChangeScheduled = false;
+    /** 状态卡上次为查仓库名请求服务器的时刻（离线时不在每次状态变化都去请求）。 */
+    this.vaultNameTriedAt = 0;
   }
   /** 供 plugin 在弹窗操作成功后调用：重渲染设置页以反映新状态（基类 update 非公开）。 */
   refresh() {
     this.update();
   }
+  /**
+   * 插件状态变了（同步轮次、连接 / 改连、接入完成、锁定 / 解锁、凭据被拒…）：让打开着的设置页立刻反映。
+   *
+   * 以前只有少数弹窗的成功回调会刷新设置页，「粘贴连接链接 → 兑换 → 接入向导」这条路径一次都没刷新：
+   * 连接早已成功，设置页还显示「尚未连接」，离开再进来才变（iPhone 真机验收反馈）。
+   * 现在 plugin.updateStatus 每次都调用这里——状态变化只有这一个出口，新加的流程不会再漏。
+   *
+   * - 页面结构没变：只就地重绘状态卡，不碰其他控件（正在输入也不受影响）；
+   * - 结构变了（未连接 ↔ 已连接、接入完成、加密状态变化…）：整页重绘；但用户正在设置页的输入框里
+   *   输入时推迟到焦点离开——整页重绘会销毁那个输入框，打断软键盘与中文输入法。
+   * 合并到下一个事件循环再做：同一操作里的连续状态变化只重绘一次，也让调用方先把字段写完。
+   */
+  stateChanged() {
+    if (this.stateChangeScheduled) return;
+    this.stateChangeScheduled = true;
+    window.setTimeout(() => {
+      this.stateChangeScheduled = false;
+      this.applyStateChange();
+    }, 0);
+  }
+  applyStateChange() {
+    if (this.shape() !== this.renderedShape) {
+      if (this.editingInSettings()) {
+        this.deferRebuild();
+        return;
+      }
+      this.update();
+      return;
+    }
+    this.refreshStatusCard();
+  }
+  /**
+   * 决定页面结构的那些状态：哪些设置项可见、各 render 项显示什么、子页入口上的当前值与提醒。
+   * 只是同步时间、冲突数的多少、同步中、仓库名这类变化不改结构，状态卡就地重绘就够了。
+   */
+  shape() {
+    const p = this.plugin;
+    const s = p.statusInput();
+    return JSON.stringify([
+      p.configured,
+      p.bootstrapReady,
+      // 子页入口（UI 焕新 U5b）：连接与设备的「需要重新连接」、同步选项的冲突提醒与当前值
+      s.credentialRejected,
+      s.conflicts > 0,
+      p.settings.autoSync,
+      p.settings.syncIntervalSeconds,
+      p.e2eeStatusText().action,
+      p.keyPolicyText(),
+      p.trustMigrationPending(),
+      p.hasTrustedDevice(),
+      p.metaMigrationActive(),
+      p.replaceJobNeedsAttention()
+    ]);
+  }
+  /** 焦点是否在设置窗口（含「高级」子页面）的可编辑控件里；向导、解锁窗口里的输入不受设置页重绘影响。 */
+  editingInSettings() {
+    const el = this.containerEl.ownerDocument?.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    const editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable === true;
+    if (!editable) return false;
+    if (this.containerEl.contains(el) || el.closest?.(".mod-settings") != null) return true;
+    const settingsWindow = this.containerEl.closest?.(".modal");
+    return settingsWindow != null && settingsWindow.contains(el);
+  }
+  deferRebuild() {
+    if (this.rebuildDeferred) return;
+    this.rebuildDeferred = true;
+    const doc = this.containerEl.ownerDocument;
+    const onFocusOut = () => {
+      window.setTimeout(() => {
+        if (!this.rebuildDeferred || this.editingInSettings()) return;
+        doc.removeEventListener("focusout", onFocusOut, true);
+        this.rebuildDeferred = false;
+        this.stateChanged();
+      }, 0);
+    };
+    doc.addEventListener("focusout", onFocusOut, true);
+  }
+  /** 就地重绘状态卡；设置页没显示（或在子页面）时它不在文档里，下次渲染自然是新的。 */
+  refreshStatusCard() {
+    const card = this.statusCard;
+    if (!card || !card.settingEl.isConnected) return;
+    card.clear();
+    this.renderStatusCard(card);
+  }
+  renderStatusCard(setting) {
+    const plugin = this.plugin;
+    this.statusCard = setting;
+    const input = plugin.statusInput();
+    if (input.configured && input.bootstrapReady && input.vaultName === null && Date.now() - this.vaultNameTriedAt > 6e4) {
+      this.vaultNameTriedAt = Date.now();
+      void plugin.listRemoteVaults().then((vaults) => {
+        const cur = vaults.find((v) => v.current);
+        if (cur) plugin.rememberVaultName(cur.name);
+      }).catch(() => void 0);
+    }
+    const summary = summarizeStatus(input);
+    setting.setDesc(
+      createFragment((frag) => {
+        for (const line of summary.lines) {
+          const row = frag.createDiv({ cls: `litesync-status-line is-${line.tone}` });
+          row.createSpan({ cls: "litesync-status-label", text: `${line.label}\uFF1A` });
+          row.createSpan({ text: line.value });
+        }
+      })
+    );
+    for (const s of summary.secondary) {
+      setting.addButton((btn) => btn.setButtonText(s.label).onClick(() => plugin.runSecondaryAction(s.kind)));
+    }
+    setting.addButton(
+      (btn) => btn.setButtonText(summary.primary.label).setCta().setDisabled(summary.primary.label === "Syncing…").onClick(() => plugin.runPrimaryAction(summary.primary.kind))
+    );
+  }
+  /**
+   * 设置页结构（UI 焕新 U5b，01-UX-PLAN §3.3「任务入口，而非长设置表」）：
+   *   首页 = 状态卡（绑定、授权、解锁、最近同步、冲突 + 唯一主按钮）+ 未连接时的「开始使用」+ 五个任务子页：
+   *   连接与设备 / 同步选项 / 仓库密码与锁定 / 恢复与帮助 / 高级与诊断。
+   * 子页用 Obsidian 1.13 声明式的原生子页面（type: "page"），不自绘侧栏；入口上的 displayValue / status
+   * 是 1.13.1 起的原生能力，旧版本宿主忽略它们。设置项的键、存储与行为不变，旧名字留作搜索别名。
+   * 安全相关的显式选择仍在「高级与诊断」里：本设备自动解锁（ADR-013）、完整替换远端的执行开关（0.20.1 阶段保护）。
+   */
   getSettingDefinitions() {
     const plugin = this.plugin;
+    const configured = () => plugin.configured;
+    const ready = () => plugin.configured && plugin.bootstrapReady;
+    this.renderedShape = this.shape();
     return [
+      // ── 首屏状态卡（UI 规格 D06）：已连接仓库 / 设备授权 / 仓库解锁 / 最近同步 / 冲突 + 唯一主按钮 ──
       {
         type: "group",
-        heading: "Server",
+        cls: "litesync-status-card",
         items: [
           {
-            name: "Server URL",
-            desc: createFragment((frag) => {
-              frag.appendText("Server address to sync against, e.g. https://sync.example.com. No server yet?");
-              frag.createEl("a", {
-                text: "View the deployment guide (litesync-server)",
-                href: "https://github.com/KJoner/litesync-server"
-              });
-            }),
-            control: { type: "text", key: "serverUrl", placeholder: "https://sync.example.com" }
-          },
-          {
-            name: "API Token",
-            desc: "Your account API Token (starts with lsk_; the admin OBSYNC_TOKEN also works). Stored in Obsidian SecretStorage, never in data.json",
-            render: (setting) => {
-              setting.addText((text) => {
-                text.inputEl.type = "password";
-                const commit = (0, import_obsidian15.debounce)(
-                  (value) => void plugin.setApiToken(value.trim()),
-                  800,
-                  true
-                );
-                text.setPlaceholder("Token").setValue(plugin.getApiToken()).onChange((value) => commit(value));
-                text.inputEl.addEventListener("blur", () => {
-                  void plugin.setApiToken(text.inputEl.value.trim());
-                });
-              });
-            }
-          },
-          {
-            name: "Test Connection",
-            desc: "Verifies the server address and token work",
-            action: (el) => {
-              el.addClass("is-disabled");
-              void plugin.testConnection().then((msg) => {
-                if (msg !== null) new import_obsidian15.Notice(msg);
-                el.removeClass("is-disabled");
-              });
-            }
-          },
-          {
-            name: "Device Name",
-            desc: "Used for conflict file names and server logs, e.g. MacBook",
-            control: { type: "text", key: "deviceName", placeholder: "MacBook" }
+            name: "LiteSync",
+            aliases: ["Status", "status", "Connect", "Unlock", "Sync"],
+            render: (setting) => this.renderStatusCard(setting)
           }
         ]
       },
+      // ── 未连接：普通用户的主入口是粘贴连接链接；自托管地址与 Token 在「高级与诊断」 ──
       {
         type: "group",
-        heading: "Sync",
+        heading: "Get Started",
+        visible: () => !configured(),
         items: [
           {
-            name: "Auto Sync",
-            desc: "Sync automatically after files change (including scheduled pulls of remote changes)",
-            control: { type: "toggle", key: "autoSync" }
-          },
-          {
-            name: "Sync Interval",
-            desc: import_obsidian15.Platform.isMobileApp ? "Scheduled pulls only run while the app is in the foreground; on mobile the minimum is 60 seconds (a sync is made up automatically when you return to the app)" : "Periodically pull changes made by other devices",
-            control: {
-              type: "dropdown",
-              key: "syncIntervalSeconds",
-              options: {
-                "15": "15 seconds",
-                "30": "30 seconds",
-                "60": "60 seconds",
-                "120": "2 minutes",
-                "300": "5 minutes",
-                "0": "Disable scheduled sync"
-              }
-            }
-          },
-          {
-            name: "Sync Obsidian config directory",
-            desc: import_obsidian15.Platform.isMobileApp ? "The config directory is never synced on mobile (desktop and mobile configs differ too much and would overwrite each other)" : "Sync the Obsidian config directory (workspace and this plugin's directory are never synced)",
-            control: { type: "toggle", key: "syncObsidian" }
-          },
-          {
-            name: "Ignore Rules",
-            desc: "One Glob pattern per line; patterns without a / match against the file name",
-            control: { type: "textarea", key: "ignorePatterns", rows: 4 }
-          },
-          {
-            name: "Sync Now",
-            desc: "Manually trigger a full sync",
-            action: () => void plugin.syncNow()
-          }
-        ]
-      },
-      {
-        type: "group",
-        heading: "Devices & Migration",
-        items: [
-          {
-            name: "Current Vault",
-            aliases: ["vault", "vault", "multi-vault", "Rename"],
-            render: (setting) => {
-              setting.setDesc("Querying the current vault…");
-              setting.addButton(
-                (btn) => btn.setButtonText("Rename…").onClick(() => new RenameVaultModal(plugin.app, plugin).open())
-              );
-              void (async () => {
-                try {
-                  const vaults = await plugin.listRemoteVaults();
-                  const cur = vaults.find((v) => v.current);
-                  if (!cur) {
-                    setting.setDesc("Not yet joined to a remote vault (run the setup wizard to bind)");
-                    return;
-                  }
-                  const extra = vaults.length > 1 ? `; ${vaults.length} vaults` : "";
-                  setting.setDesc(
-                    `Syncing to "${cur.name || "Default Vault"}" (${cur.fileCount} files${extra}). To switch or create a vault: re-run the setup wizard.`
-                  );
-                } catch {
-                  setting.setDesc("Cannot query (offline, or the server is older than v0.19)");
-                }
-              })();
-            }
-          },
-          {
-            name: "Add New Device",
-            desc: "Generate a one-time encrypted pairing QR code/link: the new device scans it and auto-imports the server config (the E2EE password is still entered by hand)",
-            action: () => plugin.openAddDeviceModal()
-          },
-          {
-            name: "Import Pairing Link",
-            desc: "Paste a pairing link generated on another device to import its server config",
+            name: "Paste Connection Link",
+            aliases: ["Pair", "Import", "QR Code", "pairing", "Connect Obsidian", "Connect Vault"],
+            desc: "Click \"Connect Obsidian\" on the vault card in the LiteSync web app, or \"Connect New Device\" on a device that has already joined, to get a link/QR code that is valid for 5 minutes. On a phone, scan the code and tap \"Open in Obsidian\"; if nothing happens, copy the link and paste it here. With your own server you can also enter the address and Token by hand under \"Advanced & Diagnostics\".",
             action: () => plugin.openPasteLinkModal()
           },
           {
-            name: "Re-run Setup Wizard",
-            desc: "Re-pick the target vault (switch / create) and how to join it (restore from remote / merge)",
-            action: () => plugin.rerunBootstrapWizard()
+            name: "Open the Web App to Register or Sign In",
+            aliases: ["Register", "Sign In", "Account", "Website", "New Vault"],
+            desc: "No account or vault yet: register on the web app, create an encrypted vault, then come back and paste its connection link.",
+            action: () => plugin.openWebsite()
           }
         ]
       },
+      // ── 任务子页 ──
       {
         type: "group",
-        heading: "End-to-End Encryption (E2EE)",
-        items: [
-          {
-            name: "Status",
-            aliases: ["E2EE", "E2EE", "Encrypt"],
-            render: (setting) => {
-              const status = plugin.e2eeStatusText();
-              setting.setDesc(status.desc);
-              setting.addButton(
-                (btn) => btn.setButtonText(status.action).onClick(async () => {
-                  await plugin.e2eeAction();
-                  this.update();
-                })
-              );
-            }
-          },
-          {
-            name: "Trust This Device (Keep Unlocked)",
-            desc: "After unlocking, the Vault Master Key is wrapped with a random device key and stored in Obsidian SecretStorage, so it unlocks automatically on later launches. The E2EE password itself is never saved.",
-            control: { type: "toggle", key: "trustDevice" }
-          },
-          {
-            name: "Forget This Device",
-            desc: "Deletes the stored key wrapping on this device and locks it; you must re-enter the E2EE password next time",
-            visible: () => plugin.hasTrustedDevice(),
-            action: () => {
-              void plugin.forgetThisDevice().then(() => this.update());
-            }
-          }
-        ]
-      },
-      {
-        type: "group",
-        heading: "Experimental (RC — do not use on your only real vault)",
-        items: [
-          {
-            name: "Encrypt Paths & File Names (Experimental)",
-            desc: createFragment((frag) => {
-              frag.appendText(
-                "Enabling this adds the \"Encrypt Paths & File Names\" command. Use it only on a test vault or a fully backed-up copy."
-              );
-              frag.createEl("br");
-              frag.appendText("· Server backups from before the migration still contain plaintext paths — that is both the rollback window and the last plaintext remnant;");
-              frag.createEl("br");
-              frag.appendText("· It can be abandoned without loss any time before migrating to verifying; after complete and erasure it cannot be rolled back;");
-              frag.createEl("br");
-              frag.appendText("· Every device must be upgraded first — older versions cannot read a pseudonym-addressed vault.");
-              frag.createEl("br");
-              frag.appendText("· Before you start, run obsync migration preflight on the server; it checks whether any device has not been upgraded yet.");
-            }),
-            control: { type: "toggle", key: "experimentalMetaEncryption" }
-          },
-          {
-            name: "Allow Irreversible Plaintext Path Erasure (Developer)",
-            desc: "Off by default. While off, the migration stops at the \"pseudonymised but not erased\" **reversible** state — which is what you want in almost every case. Once on, complete really overwrites the plaintext paths left in the database, WAL and blobs, and verifies the overwrite with a sentinel scan. That step is **irreversible**; afterwards only a pre-migration backup can restore the paths. The privacy tombstone ledger landed in v0.13.0, and the deletion barrier stays intact after erasure.",
-            visible: () => plugin.settings.experimentalMetaEncryption,
-            control: { type: "toggle", key: "allowIrreversibleMetaErase" }
-          },
-          {
-            name: "Abort Path Encryption Migration",
-            desc: "Moves the vault's metadata state back from migrating to plain; pseudonymised files stay usable and nothing destructive happens",
-            visible: () => plugin.metaMigrationActive(),
-            action: () => void plugin.abortMetaMigration()
-          }
-        ]
-      },
-      {
-        type: "group",
-        heading: "Privacy Enhancements",
-        items: [
-          {
-            name: "Obfuscate File Sizes",
-            desc: createFragment((frag) => {
-              frag.appendText(
-                "Pads ciphertext to bucket boundaries so the server sees a size range instead of an exact byte count. Exact size is itself content: a known document's byte count confirms it on a hit, and a file's size sequence draws its editing rhythm."
-              );
-              frag.createEl("br");
-              frag.appendText("· Cost: each object can take up to 12.5% more space; objects under 4KB are all counted as 4KB;");
-              frag.createEl("br");
-              frag.appendText("· Only affects content written after this is enabled; existing files are padded the next time they are modified;");
-              frag.createEl("br");
-              frag.appendText("· Deduplication inside the vault is unaffected (padding happens inside the ciphertext, so identical content still produces identical ciphertext).");
-            }),
-            control: { type: "toggle", key: "padObjectSizes" }
-          },
-          {
-            name: "Obfuscate Sync Timing",
-            desc: createFragment((frag) => {
-              frag.appendText(
-                "Aligns uploads to time windows with random jitter, so the server can tell which window an edit landed in, but not the exact second. Request rhythm is itself a keystroke record: your schedule, timezone, weekdays and holidays, even whether you are awake, can be inferred from it."
-              );
-              frag.createEl("br");
-              frag.appendText(
-                timingDisclosure(
-                  plugin.settings.timingBatchSeconds,
-                  plugin.settings.mtimeGranularitySeconds
-                )
-              );
-              frag.createEl("br");
-              frag.appendText("· The \"Sync Now\" command is unaffected — an action the user explicitly asked for is never delayed.");
-            }),
-            control: { type: "toggle", key: "obfuscateTiming" }
-          },
-          {
-            name: "Only Pad These Paths (one prefix per line)",
-            desc: "Leave empty to apply to every file. Most people have only a small number of notes worth the extra space.",
-            visible: () => plugin.settings.padObjectSizes,
-            control: { type: "textarea", key: "padPathPrefixes" }
-          }
-        ]
-      },
-      {
-        type: "group",
-        heading: "Debug",
-        items: [
-          {
-            name: "Debug Log",
-            desc: "Print sync logs to the developer console",
-            control: { type: "toggle", key: "debug" }
-          }
-        ]
+        cls: "litesync-task-pages",
+        items: [this.connectionPage(configured), this.syncPage(ready), this.keyPage(configured), this.helpPage(ready), this.advancedPage(ready)]
       }
     ];
   }
+  /** 连接与设备：当前仓库、改连、重新接入；连接新设备、已连接设备、设备名称。 */
+  connectionPage(configured) {
+    const plugin = this.plugin;
+    return {
+      type: "page",
+      name: "Connection & Devices",
+      desc: "Current vault, connect a new device, connected devices, device name",
+      visible: configured,
+      displayValue: () => {
+        const s = plugin.statusInput();
+        if (s.credentialRejected) return "Reconnect Needed";
+        return s.bootstrapReady ? "Connected" : "Waiting for You to Finish Joining";
+      },
+      status: () => {
+        const s = plugin.statusInput();
+        return s.credentialRejected || !s.bootstrapReady ? "warning" : null;
+      },
+      items: [
+        {
+          type: "group",
+          heading: "vault",
+          items: [
+            {
+              name: "Current Vault",
+              aliases: ["vault", "vault", "multi-vault", "Rename"],
+              render: (setting) => {
+                setting.setDesc("Querying the current vault…");
+                setting.addButton(
+                  (btn) => btn.setButtonText("Rename…").onClick(() => new RenameVaultModal(plugin.app, plugin).open())
+                );
+                void (async () => {
+                  try {
+                    const vaults = await plugin.listRemoteVaults();
+                    const cur = vaults.find((v) => v.current);
+                    if (!cur) {
+                      setting.setDesc("Not joined to a remote vault yet (click \"Finish Joining\" above)");
+                      return;
+                    }
+                    plugin.rememberVaultName(cur.name);
+                    const extra = vaults.length > 1 ? `; ${vaults.length} vaults` : "";
+                    setting.setDesc(
+                      `Syncing to "${cur.name || "Default Vault"}" (${cur.fileCount} files${extra}\uFF09\u3002\u4E00\u4E2A Obsidian \u5E93\u540C\u4E00\u65F6\u95F4\u53EA\u7ED1\u5B9A\u4E00\u4E2A\u8FDC\u7AEF\u4ED3\u5E93\uFF1B\u5207\u6362\u6216\u65B0\u5EFA\u4ED3\u5E93\u8BF7\u91CD\u65B0\u8FD0\u884C\u63A5\u5165\u5411\u5BFC\u3002`
+                    );
+                  } catch {
+                    setting.setDesc("Cannot query (offline, or the server is older than v0.19)");
+                  }
+                })();
+              }
+            },
+            {
+              name: "Import Another Connection Link",
+              aliases: ["Reconnect", "Change Server", "Change Vault"],
+              desc: "Connect to another server or vault: the current sync is paused and the setup wizard runs again (local notes are kept, sync records are discarded)",
+              action: () => plugin.openPasteLinkModal()
+            },
+            {
+              name: "Re-run Setup Wizard",
+              aliases: ["Switch Vault", "New Vault", "Setup Wizard"],
+              desc: "Choose the target vault again (switch / create) and how to sync first",
+              action: () => plugin.rerunBootstrapWizard()
+            }
+          ]
+        },
+        {
+          type: "group",
+          heading: "Devices",
+          items: [
+            {
+              name: "Connect New Device",
+              aliases: ["Add New Device", "Pair", "QR Code", "New Device"],
+              desc: "Generate a one-time encrypted connection link/QR code (single use, expires quickly): the new device verifies the vault after importing it, then enters the vault password. The link carries no vault password and no long-lived Token.",
+              action: () => plugin.openAddDeviceModal()
+            },
+            {
+              name: "Connected Devices",
+              aliases: ["Device List", "Devices", "Undo", "devices"],
+              desc: "See the devices connected to this vault; revoking a device is done on the web app (a revoked device cannot sync, and its local files are not deleted)",
+              action: () => plugin.openDeviceList()
+            },
+            {
+              name: "Device Name",
+              desc: "Used for conflict file names and the device list, e.g. MacBook",
+              control: { type: "text", key: "deviceName", placeholder: "MacBook" }
+            }
+          ]
+        }
+      ]
+    };
+  }
+  /** 同步选项：自动同步、检查云端更新、配置目录、忽略规则、冲突。 */
+  syncPage(ready) {
+    const plugin = this.plugin;
+    return {
+      type: "page",
+      name: "Sync Options",
+      desc: "Auto sync, cloud update checks, config directory, ignore rules, sync conflicts",
+      displayValue: () => syncSummary(plugin.settings.autoSync, this.effectiveInterval()),
+      status: () => plugin.statusInput().conflicts > 0 ? "warning" : null,
+      items: [
+        {
+          type: "group",
+          items: [
+            {
+              name: "Auto Sync",
+              desc: "Uploads automatically when local files change and checks the cloud at the frequency below. When off, sync only happens when you run \"Sync Now\"",
+              control: { type: "toggle", key: "autoSync" }
+            },
+            {
+              // UI 焕新 U5（UX-07）：说的是「检查云端更新」——本机的修改随时上传，与这一项无关。
+              // 手机只列真正生效的频率；存着 15 / 30 秒的设备显示实际执行的 60 秒，不改写设置。
+              name: "Check for Cloud Updates",
+              aliases: ["Sync Interval", "Scheduled Sync", "Pull", "interval"],
+              desc: import_obsidian17.Platform.isMobileApp ? "Takes effect when \"Auto Sync\" is on. On a phone it checks at least every 60 seconds, and only while Obsidian is in the foreground; returning to Obsidian triggers a check right away" : "Takes effect when \"Auto Sync\" is on: how often to check for changes from other devices. Local changes are uploaded automatically and are not affected by this setting",
+              control: {
+                type: "dropdown",
+                key: "syncIntervalSeconds",
+                options: import_obsidian17.Platform.isMobileApp ? MOBILE_INTERVAL_OPTIONS : DESKTOP_INTERVAL_OPTIONS
+              }
+            },
+            {
+              name: "Sync Obsidian config directory",
+              aliases: ["Configuration", "Config Directory", "config"],
+              desc: "Sync Obsidian's config directory (workspace and this plugin's directory are never synced)",
+              visible: !import_obsidian17.Platform.isMobileApp,
+              control: { type: "toggle", key: "syncObsidian" }
+            },
+            {
+              // The phone never syncs the configuration directory: say so, instead of a switch that does nothing.
+              name: "Sync Obsidian config directory",
+              aliases: ["Configuration", "Config Directory", "config"],
+              visible: import_obsidian17.Platform.isMobileApp,
+              render: (setting) => {
+                setting.setDesc("Not supported on this device: phones never sync the config directory (desktop and mobile configs differ too much and would overwrite each other).");
+              }
+            },
+            {
+              name: "Ignore Rules",
+              desc: "One Glob pattern per line; patterns without a / match against the file name",
+              control: { type: "textarea", key: "ignorePatterns", rows: 4 }
+            },
+            {
+              name: "Resolve Sync Conflicts",
+              desc: "Compare the local and remote versions one by one, choose which to keep, or merge them",
+              visible: ready,
+              action: () => plugin.openConflicts()
+            }
+          ]
+        }
+      ]
+    };
+  }
+  /** 仓库密码与锁定：解锁 / 锁定、密钥保存方式、清除自动解锁材料、锁定对本地文件意味着什么。 */
+  keyPage(configured) {
+    const plugin = this.plugin;
+    return {
+      type: "page",
+      name: "Vault Password & Locking",
+      desc: "Unlock / lock, how keys are stored, clearing the auto-unlock material",
+      visible: configured,
+      displayValue: () => {
+        const s = plugin.statusInput();
+        if (!s.bootstrapReady && s.e2ee === "disabled") return "Confirm When Joining";
+        return s.e2ee === "unlocked" ? "Unlocked" : s.e2ee === "locked" ? "Locked" : "Not Encrypted";
+      },
+      status: () => plugin.statusInput().e2ee === "locked" || plugin.trustMigrationPending() ? "warning" : null,
+      items: [
+        {
+          type: "group",
+          items: [
+            {
+              name: "Vault Encryption",
+              aliases: ["E2EE", "E2EE", "Encrypt", "Unlock", "Lock", "Vault Password"],
+              render: (setting) => {
+                const status = plugin.e2eeStatusText();
+                setting.setDesc(status.desc);
+                setting.addButton(
+                  (btn) => btn.setButtonText(status.action).onClick(async () => {
+                    await plugin.e2eeAction();
+                    this.update();
+                  })
+                );
+              }
+            },
+            {
+              name: "Key Storage",
+              aliases: ["Trust This Device", "Auto Unlock", "Strict Session Unlock", "Migrate"],
+              render: (setting) => {
+                setting.setDesc(plugin.keyPolicyText());
+                if (plugin.trustMigrationPending()) {
+                  setting.addButton(
+                    (btn) => btn.setButtonText("Migrate to Strict Session Unlock…").setCta().onClick(() => plugin.openTrustMigrationModal())
+                  );
+                }
+              }
+            },
+            {
+              // 只是去向说明：开关本身是高级区的显式选择（ADR-013），这里不放第二个开关
+              name: "Auto Unlock on This Device",
+              searchable: false,
+              desc: "Off by default (strict session unlock). Turn it on explicitly under \"Advanced & Diagnostics › Key Persistence\" when you need it; only on a device you fully control."
+            },
+            {
+              // 词表（UI 焕新 U5b）：它做的是清除本设备的自动解锁材料并锁定——不是撤销设备授权，也不是断开仓库
+              name: "Clear Auto-Unlock Material and Lock",
+              aliases: ["Forget This Device", "Auto Unlock", "forget device"],
+              desc: "Deletes the auto-unlock material stored on this device and locks it right away, so you have to enter the vault password every time from now on. It does not revoke this device's sync access and does not delete local notes",
+              visible: () => plugin.hasTrustedDevice() && !plugin.trustMigrationPending(),
+              action: () => {
+                void plugin.forgetThisDevice().then(() => this.update());
+              }
+            },
+            {
+              name: "About Local Files",
+              desc: "Device authorization is only used to reach the ciphertext on the server; unlocking the vault is what grants decryption. Markdown files and attachments already downloaded into Obsidian are always stored in plaintext the way the host app normally stores them — locking LiteSync only pauses sync and remote decryption, it does not encrypt or hide local files."
+            }
+          ]
+        }
+      ]
+    };
+  }
+  /** 恢复与帮助：版本历史、高级恢复的去向、网页与使用说明。 */
+  helpPage(ready) {
+    const plugin = this.plugin;
+    return {
+      type: "page",
+      name: "Recovery & Help",
+      desc: "Version history, recovering content you deleted or changed by mistake, the web app and the docs",
+      items: [
+        {
+          type: "group",
+          heading: "Restore",
+          items: [
+            {
+              name: "Version History of the Current Note",
+              aliases: ["Version History", "History", "Restore an Older Version", "history"],
+              desc: "View and restore older versions of the note that is open (you can also pick \"LiteSync: Version History\" in the file menu)",
+              visible: ready,
+              action: () => plugin.openActiveFileHistory()
+            },
+            {
+              name: "Replace Remote (Advanced Recovery)",
+              searchable: false,
+              desc: "Under \"Advanced & Diagnostics › Advanced Recovery\": a read-only diff preview is generated first; the execution entry point is in acceptance and off by default.",
+              visible: ready
+            }
+          ]
+        },
+        {
+          type: "group",
+          heading: "Help",
+          items: [
+            {
+              name: "Open the LiteSync Web App",
+              aliases: ["Web", "Account", "Register", "Sign In"],
+              desc: "Your account, vaults and authorized devices are all managed on the web app",
+              action: () => plugin.openWebsite()
+            },
+            {
+              name: "Docs",
+              aliases: ["Help", "Documentation", "help"],
+              desc: createFragment((frag) => {
+                frag.createEl("a", { text: "LiteSync Documentation (GitHub)", href: "https://github.com/KJoner/litesync#readme" });
+              })
+            }
+          ]
+        }
+      ]
+    };
+  }
+  /** 高级与诊断（原「高级」）：手动连接、密钥持久化、高级恢复、隐私增强、实验功能、诊断。 */
+  advancedPage(ready) {
+    const plugin = this.plugin;
+    return {
+      type: "page",
+      name: "Advanced & Diagnostics",
+      desc: "Enter the server and Token by hand, auto unlock on this device, advanced recovery, privacy enhancements, experimental features, probe and logs",
+      status: () => plugin.replaceJobNeedsAttention() ? "warning" : null,
+      items: [
+        {
+          type: "group",
+          heading: "Connect Manually",
+          items: [
+            {
+              name: "Server URL",
+              aliases: ["Server Address", "Self-Hosted", "Own Server"],
+              desc: createFragment((frag) => {
+                frag.appendText(
+                  "The sync server address, e.g. https://sync.example.com. You rarely need to type it — pasting a connection link sets it automatically."
+                );
+                frag.createEl("a", {
+                  text: "Own Server Deployment Guide",
+                  href: "https://github.com/KJoner/litesync-server"
+                });
+              }),
+              control: { type: "text", key: "serverUrl", placeholder: "https://sync.example.com" }
+            },
+            {
+              name: "API Token",
+              desc: "Your account API Token (starts with lsk_) or this device's device credential. Stored in Obsidian SecretStorage, never in data.json",
+              render: (setting) => {
+                setting.addText((text) => {
+                  text.inputEl.type = "password";
+                  const commit = (0, import_obsidian17.debounce)(
+                    (value) => void plugin.setApiToken(value.trim()),
+                    800,
+                    true
+                  );
+                  text.setPlaceholder("Token").setValue(plugin.getApiToken()).onChange((value) => commit(value));
+                  text.inputEl.addEventListener("blur", () => {
+                    void plugin.setApiToken(text.inputEl.value.trim());
+                  });
+                });
+              }
+            },
+            {
+              name: "Test Connection",
+              desc: "Verifies the server address and token work",
+              action: (el) => {
+                el.addClass("is-disabled");
+                void plugin.testConnection().then((msg) => {
+                  if (msg !== null) new import_obsidian17.Notice(msg);
+                  el.removeClass("is-disabled");
+                });
+              }
+            }
+          ]
+        },
+        {
+          type: "group",
+          heading: "Key Persistence",
+          items: [
+            {
+              name: "Auto Unlock on This Device (Recoverable Key Persistence)",
+              aliases: ["Trust This Device", "Keep Unlocked"],
+              desc: "Off by default (strict session unlock). When on, unlocking wraps the vault master key with a random device key: half goes into the plugin's data.json and half into Obsidian SecretStorage, so later launches unlock automatically. The vault password itself is not stored, but anyone with this device's files and app data could then open your notes. Only enable it on a device you fully control.",
+              control: { type: "toggle", key: "trustDevice" }
+            }
+          ]
+        },
+        {
+          type: "group",
+          heading: "Advanced Recovery",
+          items: [
+            {
+              name: "Enable \"Replace Remote with Local\" (Acceptance Stage)",
+              aliases: ["Overwrite Remote", "Local Wins", "Full Replace"],
+              desc: "This destructive advanced recovery operation is still in acceptance and off by default. While off, only a read-only diff preview can be generated, not the run itself; replace jobs that have already started can still be diagnosed, abandoned or rolled back below. Back up your local notes fully before turning it on, and make sure no other device is syncing right now.",
+              control: { type: "toggle", key: "replaceRemoteEnabled" }
+            },
+            {
+              name: "Replace Remote with Local",
+              aliases: ["Overwrite Remote", "Local Wins", "Restore"],
+              desc: "High risk: this device's sync scope wins — files that differ are overwritten with the local version and files that only exist on the remote are deleted (deletions are recorded and can be restored from history). Before it runs, a full diff preview is generated, the original remote versions are saved as a restore point, and you are asked to type the vault name to confirm. To just initialize an empty vault from the local content, use the setup wizard's \"Initialize Empty Vault from Local\".",
+              visible: () => ready() && plugin.settings.replaceRemoteEnabled,
+              action: () => plugin.openReplaceRemote()
+            },
+            {
+              name: "Preview the Difference between Local and Remote (Read-Only)",
+              aliases: ["Overwrite Remote", "Diff Preview", "Full Replace"],
+              desc: "Generates a diff preview using the rules of \"Replace Remote with Local\": which remote files will be overwritten, deleted or created. Read-only — it saves nothing and writes nothing; the execution entry point is in acceptance and needs the switch above turned on first.",
+              visible: () => ready() && !plugin.settings.replaceRemoteEnabled,
+              action: () => plugin.openReplaceRemote()
+            },
+            {
+              name: "Replace Jobs: Diagnose, Abandon or Roll Back",
+              aliases: ["Replace Jobs", "Roll Back", "Reverse Job", "Abandon Job"],
+              desc: "This device has an unfinished or partly finished \"Replace Remote with Local\" job: you can look at its progress and why it paused, abandon it, or roll the remote back to the state before the replace using the restore point — these recovery actions are not affected by the switch above.",
+              visible: () => ready() && !plugin.settings.replaceRemoteEnabled && plugin.replaceJobNeedsAttention(),
+              action: () => plugin.openReplaceRemote()
+            }
+          ]
+        },
+        {
+          type: "group",
+          heading: "Privacy Enhancements",
+          items: [
+            {
+              name: "Obfuscate File Sizes",
+              desc: createFragment((frag) => {
+                frag.appendText(
+                  "Pads ciphertext to bucket boundaries so the server sees a size range instead of an exact byte count. Exact size is itself content: a known document's byte count confirms it on a hit, and a file's size sequence draws its editing rhythm."
+                );
+                frag.createEl("br");
+                frag.appendText("· Cost: each object can take up to 12.5% more space; objects under 4KB are all counted as 4KB;");
+                frag.createEl("br");
+                frag.appendText("· Only affects content written after this is enabled; existing files are padded the next time they are modified;");
+                frag.createEl("br");
+                frag.appendText("· Deduplication inside the vault is unaffected (padding happens inside the ciphertext, so identical content still produces identical ciphertext).");
+              }),
+              control: { type: "toggle", key: "padObjectSizes" }
+            },
+            {
+              name: "Only Pad These Paths (one prefix per line)",
+              desc: "Leave empty to apply to every file. Most people have only a small number of notes worth the extra space.",
+              visible: () => plugin.settings.padObjectSizes,
+              control: { type: "textarea", key: "padPathPrefixes" }
+            },
+            {
+              name: "Obfuscate Sync Timing",
+              desc: createFragment((frag) => {
+                frag.appendText(
+                  "Aligns uploads to time windows with random jitter, so the server can tell which window an edit landed in, but not the exact second. Request rhythm is itself a keystroke record: your schedule, timezone, weekdays and holidays, even whether you are awake, can be inferred from it."
+                );
+                frag.createEl("br");
+                frag.appendText(
+                  timingDisclosure(
+                    plugin.settings.timingBatchSeconds,
+                    plugin.settings.mtimeGranularitySeconds
+                  )
+                );
+                frag.createEl("br");
+                frag.appendText("· The \"Sync Now\" command is unaffected — an action the user explicitly asked for is never delayed.");
+              }),
+              control: { type: "toggle", key: "obfuscateTiming" }
+            }
+          ]
+        },
+        {
+          type: "page",
+          name: "Experimental (RC — do not use on your only real vault)",
+          desc: "Capabilities that are still being verified, such as encrypting paths and file names",
+          items: [
+            {
+              type: "group",
+              heading: "Encrypt Paths & File Names",
+              items: [
+                {
+                  name: "Encrypt Paths & File Names (Experimental)",
+                  desc: createFragment((frag) => {
+                    frag.appendText(
+                      "Enabling this adds the \"Encrypt Paths & File Names\" command. Use it only on a test vault or a fully backed-up copy."
+                    );
+                    frag.createEl("br");
+                    frag.appendText(
+                      "· Server backups from before the migration still contain plaintext paths — that is both the rollback window and the last plaintext remnant;"
+                    );
+                    frag.createEl("br");
+                    frag.appendText("· It can be abandoned without loss any time before migrating to verifying; after complete and erasure it cannot be rolled back;");
+                    frag.createEl("br");
+                    frag.appendText("· Every device must be upgraded first — older versions cannot read a pseudonym-addressed vault.");
+                    frag.createEl("br");
+                    frag.appendText(
+                      "· Before you start, run obsync migration preflight on the server; it checks whether any device has not been upgraded yet."
+                    );
+                  }),
+                  control: { type: "toggle", key: "experimentalMetaEncryption" }
+                },
+                {
+                  name: "Allow Irreversible Plaintext Path Erasure (Developer)",
+                  desc: "Off by default. While off, the migration stops at the reversible \"pseudonymised but not erased\" state — which is what you want in almost every case. Once on, complete really overwrites the plaintext paths left in the database, WAL and blobs, and a sentinel scan verifies the overwrite; that step is irreversible, so afterwards only a pre-migration backup can restore the paths.",
+                  visible: () => plugin.settings.experimentalMetaEncryption,
+                  control: { type: "toggle", key: "allowIrreversibleMetaErase" }
+                },
+                {
+                  name: "Abort Path Encryption Migration",
+                  desc: "Moves the vault's metadata state back from migrating to plain; pseudonymised files stay usable and nothing destructive happens",
+                  visible: () => plugin.metaMigrationActive(),
+                  action: () => void plugin.abortMetaMigration()
+                }
+              ]
+            }
+          ]
+        },
+        {
+          type: "group",
+          heading: "Diagnostics",
+          items: [
+            {
+              name: "Platform Compatibility Probe",
+              aliases: ["Probe", "Diagnostics", "probe"],
+              desc: "Check whether this device's file system and encryption capabilities meet the sync requirements (read-only; the results appear in a dialog)",
+              action: () => void plugin.runPlatformProbe()
+            },
+            {
+              name: "Debug Log",
+              desc: "Print sync logs to the developer console",
+              control: { type: "toggle", key: "debug" }
+            }
+          ]
+        }
+      ]
+    };
+  }
+  /** 手机上实际执行的检查间隔（最少 60 秒；0 = 关闭定时检查）。 */
+  effectiveInterval() {
+    const v = this.plugin.settings.syncIntervalSeconds;
+    return import_obsidian17.Platform.isMobileApp && v > 0 && v < 60 ? 60 : v;
+  }
   getControlValue(key) {
-    if (key === "syncIntervalSeconds") return String(this.plugin.settings.syncIntervalSeconds);
+    if (key === "syncIntervalSeconds") return String(this.effectiveInterval());
     return this.plugin.settings[key];
   }
   async setControlValue(key, value) {
@@ -8827,9 +12301,9 @@ var SyncSettingTab = class extends import_obsidian15.PluginSettingTab {
         const url = String(value).trim();
         const changed = this.plugin.settings.serverUrl !== url;
         settings[key] = url;
-        if (changed) this.plugin.invalidateBinding("The Server URL changed");
+        if (changed) this.plugin.onServerUrlChanged();
         if (/^http:\/\//i.test(url) && !isLoopbackUrl(url)) {
-          new import_obsidian15.Notice("Note: non-local addresses must use https:// — the current http:// configuration will not sync", 8e3);
+          new import_obsidian17.Notice("Note: non-local addresses must use https:// — the current http:// configuration will not sync", 8e3);
         }
         break;
       }
@@ -8850,7 +12324,7 @@ var SyncSettingTab = class extends import_obsidian15.PluginSettingTab {
     this.plugin.applySettings();
   }
 };
-var RenameVaultModal = class extends import_obsidian15.Modal {
+var RenameVaultModal = class extends import_obsidian17.Modal {
   constructor(app, plugin) {
     super(app);
     this.plugin = plugin;
@@ -8882,7 +12356,7 @@ var RenameVaultModal = class extends import_obsidian15.Modal {
       const attemptRename = async (name) => {
         try {
           await this.plugin.renameRemoteVault(id, name);
-          new import_obsidian15.Notice(`Vault renamed to "${name}\u300D\u2713`);
+          new import_obsidian17.Notice(`Vault renamed to "${name}\u300D\u2713`);
           this.close();
           this.plugin.refreshSettingsTab();
         } catch (e) {
@@ -8929,12 +12403,12 @@ var RenameVaultModal = class extends import_obsidian15.Modal {
 };
 
 // src/share/share-modal.ts
-var import_obsidian16 = require("obsidian");
+var import_obsidian18 = require("obsidian");
 var SHARE_IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
 var SHARE_ATTACHMENT_BUDGET = 64 << 20;
 async function collectImageEmbeds(ctx, notePath, warn) {
   const file = ctx.app.vault.getAbstractFileByPath(notePath);
-  if (!(file instanceof import_obsidian16.TFile)) return [];
+  if (!(file instanceof import_obsidian18.TFile)) return [];
   const embeds = ctx.app.metadataCache.getFileCache(file)?.embeds ?? [];
   const out = [];
   const seen = /* @__PURE__ */ new Set();
@@ -8965,9 +12439,9 @@ function shareUrl(serverUrl, id, keyB64url) {
 }
 async function copyText(text) {
   await navigator.clipboard.writeText(text);
-  new import_obsidian16.Notice("Link copied");
+  new import_obsidian18.Notice("Link copied");
 }
-var ShareModal = class extends import_obsidian16.Modal {
+var ShareModal = class extends import_obsidian18.Modal {
   constructor(ctx, serverUrl, path) {
     super(ctx.app);
     this.ctx = ctx;
@@ -9026,7 +12500,7 @@ var ShareModal = class extends import_obsidian16.Modal {
         const plain = await adapter.readBinary(this.path);
         const keyRaw = randomBytes(32);
         const displayName = this.path.slice(this.path.lastIndexOf("/") + 1);
-        const attachments = await collectImageEmbeds(this.ctx, this.path, (m) => new import_obsidian16.Notice(m));
+        const attachments = await collectImageEmbeds(this.ctx, this.path, (m) => new import_obsidian18.Notice(m));
         const payload = await encryptShare(keyRaw, frameShareBundle(displayName, plain, attachments));
         let expiresAt;
         if (select.value === "custom") {
@@ -9060,14 +12534,14 @@ var ShareModal = class extends import_obsidian16.Modal {
         row.createEl("button", { text: "Copy Link", cls: "mod-cta" }).onclick = () => void copyText(url);
         btn.setText("Created ✓");
       } catch (e) {
-        new import_obsidian16.Notice(`Create share failed: ${e instanceof Error ? e.message : String(e)}`);
+        new import_obsidian18.Notice(`Create share failed: ${e instanceof Error ? e.message : String(e)}`);
         btn.disabled = false;
         btn.setText("Create share link");
       }
     };
   }
 };
-var ShareManageModal = class extends import_obsidian16.Modal {
+var ShareManageModal = class extends import_obsidian18.Modal {
   constructor(ctx, serverUrl) {
     super(ctx.app);
     this.ctx = ctx;
@@ -9121,10 +12595,10 @@ var ShareManageModal = class extends import_obsidian16.Modal {
             await this.ctx.client.revokeShare(s.id);
             delete this.ctx.store.state.shares[s.id];
             await this.ctx.store.save();
-            new import_obsidian16.Notice("Revoked");
+            new import_obsidian18.Notice("Revoked");
             await this.render();
           } catch (e) {
-            new import_obsidian16.Notice(`Revoke failed: ${e instanceof Error ? e.message : String(e)}`);
+            new import_obsidian18.Notice(`Revoke failed: ${e instanceof Error ? e.message : String(e)}`);
           }
         };
       }
@@ -9152,7 +12626,9 @@ function emptyState() {
     trustAnchor: null,
     checkpointChain: [],
     binding: null,
-    recovery: null
+    recovery: null,
+    pendingPairingTrust: null,
+    replaceJob: null
   };
 }
 function newOwnershipToken() {
@@ -9656,7 +13132,9 @@ function normalizeState(raw) {
     trustAnchor: normalizeTrustAnchor(raw.trustAnchor),
     checkpointChain: Array.isArray(raw.checkpointChain) ? raw.checkpointChain.slice(-64) : [],
     binding: normalizeBinding(raw.binding),
-    recovery: raw.recovery && typeof raw.recovery === "object" ? raw.recovery : null
+    recovery: raw.recovery && typeof raw.recovery === "object" ? raw.recovery : null,
+    pendingPairingTrust: normalizePendingPairingTrust(raw.pendingPairingTrust),
+    replaceJob: normalizeReplaceJob(raw.replaceJob)
   };
   for (const fs of Object.values(state.files)) {
     if (!fs.serverHash) fs.serverHash = fs.hash;
@@ -9737,6 +13215,36 @@ function normalizeBlockedChanges(raw) {
   }
   return out;
 }
+function normalizePendingPairingTrust(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const p = raw;
+  const a = p.anchor;
+  if (typeof p.vaultIdentity !== "string" || !a || typeof a !== "object") return null;
+  if (typeof a.repoEpoch !== "string" || typeof a.checkpointHash !== "string" || typeof a.headSequence !== "number") {
+    return null;
+  }
+  if (!a.devicePublicKeys || typeof a.devicePublicKeys !== "object") return null;
+  return {
+    vaultIdentity: p.vaultIdentity,
+    anchor: {
+      repoEpoch: a.repoEpoch,
+      checkpointHash: a.checkpointHash,
+      headSequence: a.headSequence,
+      devicePublicKeys: a.devicePublicKeys
+    },
+    receivedAt: typeof p.receivedAt === "number" ? p.receivedAt : 0
+  };
+}
+function normalizeReplaceJob(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const j = raw;
+  if (typeof j.jobId !== "string" || typeof j.state !== "string" || !Array.isArray(j.items)) return null;
+  if (typeof j.plannedHeadSequence !== "number" || typeof j.vaultIdentity !== "string") return null;
+  return {
+    ...j,
+    ownSequences: Array.isArray(j.ownSequences) ? j.ownSequences : []
+  };
+}
 function normalizeTrustAnchor(raw) {
   if (!raw || typeof raw !== "object") return null;
   const a = raw;
@@ -9808,190 +13316,6 @@ async function readStored(app) {
   }
 }
 
-// src/sync/freshness.ts
-async function verifyFreshness(anchor, knownChain, cp, vaultId) {
-  const publicKey = anchor.devicePublicKeys[cp.body.signingDeviceId];
-  if (publicKey === void 0) {
-    return {
-      ok: false,
-      kind: "unknown-signer",
-      message: `checkpoint signed by an unknown device ${cp.body.signingDeviceId.slice(0, 8)}… signed; please add that device to the trust set via pairing first`
-    };
-  }
-  if (anchor.revokedDevices.includes(cp.body.signingDeviceId)) {
-    return {
-      ok: false,
-      kind: "revoked-signer",
-      message: `checkpoint signed by a revoked device ${cp.body.signingDeviceId.slice(0, 8)}… signed, rejected`
-    };
-  }
-  if (!await verifyCheckpoint(publicKey, cp)) {
-    return { ok: false, kind: "bad-signature", message: "Checkpoint signature verification failed — sync stopped" };
-  }
-  if (cp.body.vaultId !== vaultId) {
-    return { ok: false, kind: "wrong-vault", message: "The checkpoint belongs to another vault — rejected" };
-  }
-  if (cp.body.repoEpoch !== anchor.repoEpoch) {
-    return {
-      ok: false,
-      kind: "epoch-mismatch",
-      message: "The checkpoint's repoEpoch does not match the local trust anchor; after disaster recovery the trust chain must be re-established"
-    };
-  }
-  if (cp.hash === anchor.checkpointHash) {
-    return { ok: true, kind: "same", checkpoint: cp };
-  }
-  if (cp.body.headSequence < anchor.headSequence) {
-    return {
-      ok: false,
-      kind: "rollback",
-      message: `The server's vault state is older than what this device has confirmed (head ${cp.body.headSequence} < confirmed ${anchor.headSequence}), sync stopped`
-    };
-  }
-  if (cp.body.headSequence === anchor.headSequence) {
-    return {
-      ok: false,
-      kind: "fork",
-      message: `Two different vault states at the same head sequence (${cp.body.headSequence}) — the server may be showing different devices different histories; sync stopped`
-    };
-  }
-  if (!knownChain.includes(cp.body.previousCheckpointHash)) {
-    return {
-      ok: false,
-      kind: "broken-chain",
-      message: "The checkpoint cannot be connected to the history this device knows; that usually means the server holds a parallel history — sync stopped"
-    };
-  }
-  return { ok: true, kind: "extends", checkpoint: cp };
-}
-function advanceAnchor(anchor, knownChain, cp, limit = 64) {
-  const chain = [...knownChain, cp.hash];
-  return {
-    anchor: { ...anchor, checkpointHash: cp.hash, headSequence: cp.body.headSequence, updatedAt: Date.now() },
-    chain: chain.slice(-limit)
-  };
-}
-
-// src/sync/checkpoint-sync.ts
-function localCheckpointObjects(ctx) {
-  const out = [];
-  for (const path of ctx.store.paths()) {
-    const fs = ctx.store.get(path);
-    if (fs?.fileId === void 0) continue;
-    out.push({
-      fileId: fs.fileId,
-      contentGeneration: fs.generation ?? 0,
-      metaGeneration: fs.metaGeneration ?? 0,
-      contentHash: fs.serverHash,
-      metadataHash: fs.metaFingerprint ?? "",
-      state: "live"
-    });
-  }
-  return out;
-}
-async function verifyCheckpointChain(ctx) {
-  const anchor = ctx.store.state.trustAnchor;
-  if (anchor === null) return true;
-  let bundle;
-  try {
-    bundle = await ctx.client.checkpoints(anchor.headSequence);
-  } catch (e) {
-    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
-      ctx.log("checkpoint: the server does not support signed checkpoints, so this round has no freshness protection");
-      return true;
-    }
-    throw e;
-  }
-  if (bundle.conflicting.length > 1) {
-    const msg = `Vault fork detected: at the same position there are ${bundle.conflicting.length} different signed states. The server may be showing different devices different histories — auto-sync stopped`;
-    ctx.gate.markIntegrityError(msg);
-    ctx.notify(msg);
-    return false;
-  }
-  const effective = {
-    ...anchor,
-    revokedDevices: [.../* @__PURE__ */ new Set([...anchor.revokedDevices, ...bundle.revokedDevices])]
-  };
-  let chain = ctx.store.state.checkpointChain;
-  for (const cp of bundle.checkpoints) {
-    const verdict = await verifyFreshness(effective, chain, cp, ctx.store.state.bootstrap.remoteVaultId ?? "");
-    if (!verdict.ok) {
-      ctx.gate.markIntegrityError(verdict.message);
-      ctx.notify(verdict.message);
-      ctx.log(`checkpoint: rejected (${verdict.kind})`);
-      return false;
-    }
-    if (verdict.kind === "same") continue;
-    const next = advanceAnchor(effective, chain, cp);
-    ctx.store.state.trustAnchor = next.anchor;
-    ctx.store.state.checkpointChain = next.chain;
-    chain = next.chain;
-    ctx.log(`checkpoint: adopted ${cp.hash.slice(0, 12)}\u2026 (head ${cp.body.headSequence})`);
-  }
-  return true;
-}
-async function publishCheckpoint(ctx) {
-  const anchor = ctx.store.state.trustAnchor;
-  const pkcs8 = ctx.signingKeyPkcs8?.();
-  if (anchor === null || !pkcs8) return;
-  const b = ctx.store.state.bootstrap;
-  const head = ctx.store.state.lastSequence;
-  if (head <= anchor.headSequence) return;
-  try {
-    const objects = localCheckpointObjects(ctx);
-    const body = {
-      version: 1,
-      vaultId: b.remoteVaultId ?? "",
-      repoEpoch: b.repoEpoch ?? "",
-      formatEpoch: b.formatEpoch ?? 1,
-      keyEpoch: b.keyEpoch ?? 0,
-      headSequence: head,
-      objectsRoot: await objectsRoot(objects),
-      objectCount: objects.length,
-      previousCheckpointHash: anchor.checkpointHash,
-      signingDeviceId: ctx.store.state.deviceId,
-      timestamp: Date.now()
-    };
-    const priv = await importSigningPrivateKey(pkcs8);
-    const signed = await signCheckpoint(priv, body);
-    await ctx.client.publishCheckpoint(signed);
-    ctx.store.state.trustAnchor = {
-      ...anchor,
-      checkpointHash: signed.hash,
-      headSequence: head,
-      updatedAt: Date.now()
-    };
-    ctx.store.state.checkpointChain = [...ctx.store.state.checkpointChain, signed.hash].slice(-64);
-    ctx.log(`checkpoint: published ${signed.hash.slice(0, 12)}\u2026 (head ${head}, ${objects.length} objects)`);
-  } catch (e) {
-    ctx.log(`checkpoint: publish failed (${e instanceof Error ? e.message : String(e)})`);
-  }
-}
-async function ensureSigningKeyRegistered(ctx, publicKeyB64) {
-  if (!publicKeyB64) return;
-  try {
-    await ctx.client.registerSigningKey(publicKeyB64);
-  } catch (e) {
-    ctx.log(`checkpoint: register signing key failed (${e instanceof Error ? e.message : String(e)})`);
-    return;
-  }
-  if (ctx.store.state.trustAnchor !== null) return;
-  if (ctx.store.state.bootstrap.mode !== "local-init") {
-    ctx.log("checkpoint: no trust chain established (this device is not the first device and needs a trusted anchor via pairing)");
-    return;
-  }
-  ctx.store.state.trustAnchor = {
-    repoEpoch: ctx.store.state.bootstrap.repoEpoch ?? "",
-    checkpointHash: "",
-    headSequence: 0,
-    devicePublicKeys: { [ctx.store.state.deviceId]: publicKeyB64 },
-    revokedDevices: [],
-    updatedAt: Date.now()
-  };
-  ctx.store.state.checkpointChain = [];
-  ctx.log("checkpoint: a genesis trust anchor was established (this device is the vault's first device)");
-}
-
 // src/sync/sync-manager.ts
 var RETRY_DELAYS = [5, 15, 30, 60, 120, 300];
 var MAX_FOLLOW_UPS = 8;
@@ -10035,6 +13359,8 @@ var SyncManager = class {
     this.serverKeyEpoch = -1;
     /** 「服务器加密状态自相矛盾」的常驻通知句柄（恢复时撤下） */
     this.e2eeMismatchNotice = null;
+    /** 本轮 /info 报告的服务器水位（PL-06：低于已确认检查点即回退证据，不依赖服务器交出 checkpoint） */
+    this.serverHead = void 0;
   }
   get isSyncing() {
     return this.syncing;
@@ -10187,7 +13513,7 @@ var SyncManager = class {
         await ensureSigningKeyRegistered(this.ctx, pub);
         this.ctx.onSigningKeyRegistered?.();
       }
-      if (!await verifyCheckpointChain(this.ctx)) {
+      if (!await verifyCheckpointChain(this.ctx, this.serverHead)) {
         await this.ctx.store.save();
         this.onStatus("offline", "An abnormal vault state was detected — auto-sync stopped");
         return;
@@ -10243,6 +13569,9 @@ var SyncManager = class {
           if (handle) this.credentialNotice = handle;
         }
         this.onStatus("offline", msg);
+      } else if (e instanceof ApiError && e.is("IDENTITY_UNAVAILABLE")) {
+        this.onStatus("offline", IDENTITY_UNAVAILABLE_TEXT);
+        this.scheduleRetry(e.retryAfterSeconds);
       } else {
         this.onStatus("offline", failure.message);
         this.scheduleRetry();
@@ -10276,6 +13605,7 @@ var SyncManager = class {
       this.ctx.store.clearBinding();
     }
     const info = await this.ctx.client.info();
+    this.serverHead = info.headSequence ?? info.latestSequence;
     this.ctx.gate.markCredentialRejected(null);
     this.credentialWarned = false;
     this.credentialNotice?.hide();
@@ -10320,8 +13650,13 @@ var SyncManager = class {
   /** 补登记重置凭证：失败只记日志（下个会话再试），绝不打扰用户。 */
   async registerResetAuthOnce() {
     try {
+      const context = this.ctx.e2ee.contextGeneration;
       const resetAuth = await this.ctx.e2ee.resetAuth();
       if (!resetAuth) return;
+      if (context !== this.ctx.e2ee.contextGeneration) {
+        this.resetAuthChecked = false;
+        return;
+      }
       await this.ctx.client.registerResetAuth(resetAuth);
       this.ctx.log("reset-auth registered");
     } catch (e) {
@@ -10337,6 +13672,7 @@ var SyncManager = class {
     if (saved && info.vaultId && info.vaultId !== saved) {
       this.ctx.store.resetForNewRepository();
       this.ctx.store.clearBinding();
+      this.ctx.e2ee.switchContext({ lock: true });
       await this.ctx.store.save();
       const msg = "The sync vault on the server has changed (vaultId changed), so sync is paused and the old vault's sync records are discarded;\nlocal notes are unaffected. Please re-run the setup wizard (or click \"Test Connection\") to confirm how this device joins.";
       this.ctx.notify(msg);
@@ -10439,8 +13775,9 @@ var SyncManager = class {
       this.ctx.log(`device credential exchange failed: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  scheduleRetry() {
-    const delay = RETRY_DELAYS[Math.min(this.retryIndex, RETRY_DELAYS.length - 1)];
+  /** 退避重试；minSeconds = 服务器要求的最早重试时间（Retry-After），只会拉长、不会缩短退避 */
+  scheduleRetry(minSeconds) {
+    const delay = Math.max(RETRY_DELAYS[Math.min(this.retryIndex, RETRY_DELAYS.length - 1)], minSeconds ?? 0);
     this.retryIndex++;
     this.ctx.log(`retry in ${delay}s`);
     this.retryTimer = window.setTimeout(() => {
@@ -10530,7 +13867,7 @@ function globToRegExp(glob) {
 }
 
 // src/diagnostics/platform-probe.ts
-var import_obsidian17 = require("obsidian");
+var import_obsidian19 = require("obsidian");
 var PROBE_PREFIX = ".probe";
 async function sameFile(app, dir, a, b) {
   const adapter = app.vault.adapter;
@@ -10661,13 +13998,13 @@ async function runPlatformProbe(app, pluginDir, pluginVersion, committer) {
 }
 function describePlatform() {
   const parts = [];
-  if (import_obsidian17.Platform.isIosApp) parts.push("iOS");
-  else if (import_obsidian17.Platform.isAndroidApp) parts.push("Android");
-  else if (import_obsidian17.Platform.isMacOS) parts.push("macOS");
-  else if (import_obsidian17.Platform.isWin) parts.push("Windows");
-  else if (import_obsidian17.Platform.isLinux) parts.push("Linux");
+  if (import_obsidian19.Platform.isIosApp) parts.push("iOS");
+  else if (import_obsidian19.Platform.isAndroidApp) parts.push("Android");
+  else if (import_obsidian19.Platform.isMacOS) parts.push("macOS");
+  else if (import_obsidian19.Platform.isWin) parts.push("Windows");
+  else if (import_obsidian19.Platform.isLinux) parts.push("Linux");
   else parts.push("unknown");
-  parts.push(import_obsidian17.Platform.isMobileApp ? "mobile" : "desktop");
+  parts.push(import_obsidian19.Platform.isMobileApp ? "mobile" : "desktop");
   return parts.join(" / ");
 }
 function renderProbeReport(rep) {
@@ -10714,6 +14051,456 @@ function renderProbeReport(rep) {
   return lines.join("\n");
 }
 
+// src/crypto/trust-migration.ts
+var KEY_POLICY_VERSION = 2;
+function migrationPending(s) {
+  const st = s.trustMigration?.state;
+  return st === "legacy_trust_found" || st === "recovery_proven" || st === "pending_writes_handled" || st === "clearing";
+}
+function persistenceExplicit(s) {
+  return s.trustDevice && !migrationPending(s);
+}
+function applyKeyPolicy(settings, secrets, opts) {
+  if ((settings.keyPolicyVersion ?? 0) >= KEY_POLICY_VERSION) return false;
+  const blob = secrets.getSecret(VAULT_KEY_SECRET_ID);
+  const blobKeyId = trustBlobKeyId(blob);
+  const hasMaterial = settings.trustDevice && settings.deviceKeyB64 !== "" && blobKeyId !== null;
+  if (hasMaterial) {
+    settings.trustMigration = {
+      state: "legacy_trust_found",
+      keyId: blobKeyId,
+      vaultIdentity: opts.vaultIdentity,
+      detectedAt: opts.now
+    };
+  } else {
+    if (settings.deviceKeyB64 !== "") settings.deviceKeyB64 = "";
+    if (blob) secrets.setSecret(VAULT_KEY_SECRET_ID, "");
+    settings.trustDevice = false;
+    settings.trustMigration = null;
+  }
+  settings.keyPolicyVersion = KEY_POLICY_VERSION;
+  return true;
+}
+function bytesEqualConstantTime(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+function record(deps) {
+  return deps.settings.trustMigration ?? null;
+}
+async function fail(deps, error) {
+  const r = record(deps);
+  if (r) {
+    r.lastError = error;
+    try {
+      await deps.saveSettings();
+    } catch (e) {
+      if (!(e instanceof SettingsWriteError)) throw e;
+    }
+  }
+  return { ok: false, error };
+}
+var SettingsWriteError = class extends Error {
+  constructor(message = "The Settings File Was Not Written") {
+    super(message);
+    this.name = "SettingsWriteError";
+  }
+};
+function trustSettingsPersisted(expected, raw) {
+  if (raw === null) return false;
+  let back;
+  try {
+    back = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  const pick = (x) => JSON.stringify([x.trustDevice ?? null, x.deviceKeyB64 ?? null, x.trustMigration ?? null]);
+  return pick(back) === pick(JSON.parse(JSON.stringify(expected)));
+}
+async function saveTrustSettingsVerified(save, readBack, expected) {
+  await save();
+  let raw;
+  try {
+    raw = await readBack();
+  } catch {
+    raw = null;
+  }
+  if (!trustSettingsPersisted(expected, raw)) {
+    throw new SettingsWriteError("This device's settings file (data.json) could not be written: it may be read-only, the disk may be full, or you may lack permission");
+  }
+}
+async function guardSettingsWrites(step) {
+  try {
+    return await step();
+  } catch (e) {
+    if (e instanceof SettingsWriteError) return { ok: false, error: "settings-write-failed" };
+    throw e;
+  }
+}
+async function unwrapLegacy(deps) {
+  const r = record(deps);
+  if (!r || deps.settings.deviceKeyB64 === "") return null;
+  const blob = deps.secrets.getSecret(VAULT_KEY_SECRET_ID);
+  if (!blob) return null;
+  let deviceKey;
+  try {
+    deviceKey = b64decode(deps.settings.deviceKeyB64);
+  } catch {
+    return null;
+  }
+  try {
+    return await unwrapVmkForDevice(deviceKey, blob, trustBlobKeyId(blob) ?? r.keyId);
+  } finally {
+    deviceKey.fill(0);
+  }
+}
+async function markNoUsableMaterial(deps) {
+  const r = record(deps);
+  r.state = "recovery_proven";
+  r.method = "no-usable-material";
+  r.provenAt = deps.now();
+  r.lastError = void 0;
+  await deps.saveSettings();
+  return { ok: true, state: r.state };
+}
+async function proveByPassword(deps, password) {
+  return guardSettingsWrites(() => proveByPasswordImpl(deps, password));
+}
+async function proveByPasswordImpl(deps, password) {
+  const r = record(deps);
+  if (!r || r.state !== "legacy_trust_found" && r.state !== "recovery_proven") return fail(deps, "invalid-state");
+  const legacy = await unwrapLegacy(deps);
+  if (legacy === null) return markNoUsableMaterial(deps);
+  try {
+    let doc = null;
+    try {
+      doc = (await deps.fetchKeyDoc())?.doc ?? null;
+    } catch {
+      doc = deps.cachedKeyDoc();
+      if (doc === null) return fail(deps, "offline");
+    }
+    if (doc === null) return fail(deps, "no-key-doc");
+    const key = await unlockVaultKey(doc, password);
+    if (key === null) return fail(deps, "wrong-password");
+    const pwRaw = await exportVmkRaw(key);
+    try {
+      if (!bytesEqualConstantTime(pwRaw, legacy)) return fail(deps, "vmk-mismatch");
+    } finally {
+      pwRaw.fill(0);
+    }
+    r.state = "recovery_proven";
+    r.method = "password";
+    r.provenAt = deps.now();
+    r.lastError = void 0;
+    await deps.saveSettings();
+    return { ok: true, state: r.state };
+  } finally {
+    legacy.fill(0);
+  }
+}
+async function proveByRewrap(deps, newPassword) {
+  return guardSettingsWrites(() => proveByRewrapImpl(deps, newPassword));
+}
+async function proveByRewrapImpl(deps, newPassword) {
+  const r = record(deps);
+  if (!r || r.state !== "legacy_trust_found") return fail(deps, "invalid-state");
+  const legacy = await unwrapLegacy(deps);
+  if (legacy === null) return fail(deps, "material-unreadable");
+  try {
+    let current;
+    try {
+      current = await deps.fetchKeyDoc();
+    } catch {
+      return fail(deps, "offline");
+    }
+    if (current === null) return fail(deps, "no-key-doc");
+    const blobKeyId = trustBlobKeyId(deps.secrets.getSecret(VAULT_KEY_SECRET_ID)) ?? r.keyId;
+    const currentKeyId = keyIdOf(current.doc);
+    const ownLanded = r.pendingRewrapKeyId !== void 0 && currentKeyId === r.pendingRewrapKeyId;
+    if (currentKeyId !== blobKeyId && !ownLanded) return fail(deps, "doc-changed");
+    const next = await wrapVmkIntoKeyDoc(newPassword, legacy, current.doc);
+    const prevPending = r.pendingRewrapKeyId;
+    r.pendingRewrapKeyId = keyIdOf(next);
+    try {
+      await deps.saveSettings();
+    } catch (e) {
+      r.pendingRewrapKeyId = prevPending;
+      throw e;
+    }
+    try {
+      await deps.replaceKeyDoc(next, current.fingerprint);
+    } catch (e) {
+      const status = e?.status;
+      if (status === 412 || status === 409) return fail(deps, "cas-conflict");
+      return fail(deps, "offline");
+    }
+    try {
+      const deviceKey = b64decode(deps.settings.deviceKeyB64);
+      try {
+        deps.secrets.setSecret(VAULT_KEY_SECRET_ID, await wrapVmkForDevice(deviceKey, legacy, keyIdOf(next)));
+      } finally {
+        deviceKey.fill(0);
+      }
+    } catch {
+      return fail(deps, "secret-store-failed");
+    }
+    r.keyId = keyIdOf(next);
+    await deps.onKeyDocReplaced(next, legacy);
+    await deps.saveSettings();
+    let fetched;
+    try {
+      fetched = await deps.fetchKeyDoc();
+    } catch {
+      return fail(deps, "offline");
+    }
+    if (fetched === null) return fail(deps, "verify-failed");
+    const key = await unlockVaultKey(fetched.doc, newPassword);
+    if (key === null) return fail(deps, "verify-failed");
+    const raw = await exportVmkRaw(key);
+    try {
+      if (!bytesEqualConstantTime(raw, legacy)) return fail(deps, "verify-failed");
+    } finally {
+      raw.fill(0);
+    }
+    r.state = "recovery_proven";
+    r.method = "rewrap";
+    r.provenAt = deps.now();
+    r.lastError = void 0;
+    r.pendingRewrapKeyId = void 0;
+    await deps.saveSettings();
+    return { ok: true, state: r.state };
+  } finally {
+    legacy.fill(0);
+  }
+}
+async function handlePendingWrites(deps) {
+  return guardSettingsWrites(() => handlePendingWritesImpl(deps));
+}
+async function handlePendingWritesImpl(deps) {
+  const r = record(deps);
+  if (!r || r.state !== "recovery_proven") return fail(deps, "invalid-state");
+  try {
+    await deps.drainQueue?.();
+  } catch {
+  }
+  const pw = await deps.pendingWrites();
+  if (pw.count > 0 && !pw.durable) return fail(deps, "pending-writes");
+  r.state = "pending_writes_handled";
+  r.handledAt = deps.now();
+  r.lastError = void 0;
+  await deps.saveSettings();
+  return { ok: true, state: r.state };
+}
+async function clearLegacyMaterial(deps) {
+  return guardSettingsWrites(() => clearLegacyMaterialImpl(deps));
+}
+async function clearLegacyMaterialImpl(deps) {
+  const r = record(deps);
+  if (!r || r.state !== "pending_writes_handled" && r.state !== "clearing") return fail(deps, "invalid-state");
+  if (r.state !== "clearing") {
+    const prev = r.state;
+    r.state = "clearing";
+    try {
+      await deps.saveSettings();
+    } catch (e) {
+      r.state = prev;
+      throw e;
+    }
+  }
+  deps.secrets.setSecret(VAULT_KEY_SECRET_ID, "");
+  deps.settings.deviceKeyB64 = "";
+  deps.settings.trustDevice = false;
+  if (deps.secrets.getSecret(VAULT_KEY_SECRET_ID)) return fail(deps, "state-unhealthy");
+  r.state = "strict_mode";
+  r.completedAt = deps.now();
+  r.lastError = void 0;
+  await deps.saveSettings();
+  return { ok: true, state: r.state };
+}
+async function advanceAfterProof(deps) {
+  let r = record(deps);
+  if (r?.state === "recovery_proven") {
+    const step = await handlePendingWrites(deps);
+    if (!step.ok) return step;
+    r = record(deps);
+  }
+  if (r?.state === "pending_writes_handled" || r?.state === "clearing") return clearLegacyMaterial(deps);
+  return r ? { ok: true, state: r.state } : { ok: false, error: "invalid-state" };
+}
+async function keepLegacyTrust(deps) {
+  return guardSettingsWrites(() => keepLegacyTrustImpl(deps));
+}
+async function keepLegacyTrustImpl(deps) {
+  const r = record(deps);
+  if (!r || r.state !== "legacy_trust_found") return fail(deps, "invalid-state");
+  r.state = "user_kept";
+  r.lastError = void 0;
+  await deps.saveSettings();
+  return { ok: true, state: r.state };
+}
+function keyPolicyLabel(s) {
+  if (migrationPending(s)) return "Legacy device trust pending migration: this device still holds key material that can auto-unlock";
+  if (s.trustDevice) return "Auto unlock on this device (you chose recoverable key persistence)";
+  return "Strict session unlock: the password is used only in this session and must be entered again after a restart or a lock";
+}
+function trustMigrationErrorText(e) {
+  switch (e) {
+    case "wrong-password":
+      return "The password is wrong. You can retry; if you really forgot it, use \"Forgot the password? Set a new one on this device\" instead.";
+    case "vmk-mismatch":
+      return "This password can open the vault key on the server, but it is not the same key as the one stored on this device — the vault key on the server has been replaced. The migration has stopped and the old material on this device is unchanged.";
+    case "doc-changed":
+      return "The vault key document on the server has been replaced, so without the password it cannot be confirmed that it is the same key as the one stored on this device. Verify with the current vault password instead, or do this on another device that is already unlocked.";
+    case "material-unreadable":
+      return "The old trust material stored on this device can no longer be opened, so it cannot be used to set a new password. Verify with the vault password.";
+    case "no-key-doc":
+      return "The server has no encrypted key document for this vault (is end-to-end encryption not enabled on the vault?).";
+    case "cas-conflict":
+      return "While uploading the new key document, the document on the server was found to have just been replaced by another device — stopped, and nothing was overwritten. Open the migration again and retry.";
+    case "verify-failed":
+      return "The new key document was uploaded, but after downloading it again the same key cannot be opened with the new password. The old material on this device stays usable — please retry or contact support.";
+    case "offline":
+      return "Cannot connect to the server. Verification with the password can be done offline (it needs the locally cached key document); setting a new password requires a connection.";
+    case "pending-writes":
+      return "There are pending changes that have not been confirmed as saved, so the old material is not cleared yet. Please sync once first.";
+    case "state-unhealthy":
+      return "The check after clearing the old material failed (data is still in SecretStorage) — restart Obsidian and retry.";
+    case "secret-store-failed":
+      return "The new key document was uploaded, but writing to this device's secure storage (SecretStorage) failed. The old material is untouched and still works, and nothing was cleared; restart Obsidian and retry — it will recognize the new document on the server and keep using the same key.";
+    case "settings-write-failed":
+      return "This device's settings file (data.json in the LiteSync plugin directory) cannot be written: it may be read-only, the disk may be full, or you may lack permission. The migration stopped at this step without changing the server or clearing the old material; once it is fixed, open the migration again to continue.";
+    case "invalid-state":
+      return "The migration state does not allow this step — please open the migration window again.";
+  }
+}
+
+// src/crypto/trust-migration-modal.ts
+var import_obsidian20 = require("obsidian");
+var TrustMigrationModal = class extends import_obsidian20.Modal {
+  constructor(app, deps, onChanged) {
+    super(app);
+    this.deps = deps;
+    this.onChanged = onChanged;
+    this.busy = false;
+  }
+  onOpen() {
+    this.render();
+  }
+  onClose() {
+    this.contentEl.empty();
+    this.onChanged();
+  }
+  render() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.titleEl.setText("Migrate to Strict Session Unlock");
+    const state = this.deps.settings.trustMigration?.state;
+    if (state === "recovery_proven" || state === "pending_writes_handled" || state === "clearing") {
+      contentEl.createEl("p", { text: "The vault has been confirmed recoverable with the password. One last step is left: clearing the auto-unlock material stored on this device." });
+      const status = contentEl.createDiv({ cls: "litesync-history-meta" });
+      const footer2 = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+      const btn = footer2.createEl("button", { text: "Continue the Migration", cls: "mod-cta" });
+      btn.onclick = () => void this.finish(btn, status);
+      footer2.createEl("button", { text: "Later" }).onclick = () => this.close();
+      return;
+    }
+    contentEl.createEl("p", {
+      text: "This device still uses the legacy \"Trust This Device\": the material that can auto-unlock the vault is stored on this device, so anyone with this device's files and app data could open your notes directly."
+    });
+    contentEl.createEl("p", {
+      text: "New versions default to strict session unlock: the vault password is used only in this session and must be entered again after locking, switching vaults or restarting Obsidian. Before you switch, make sure you can still open this vault with the password — the migration deletes no notes and changes no sync records."
+    });
+    contentEl.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "Reminder: Markdown files and attachments already downloaded into Obsidian are always plaintext files; locking LiteSync does not encrypt them."
+    });
+    contentEl.createEl("h4", { text: "Verify with the Vault Password" });
+    const pw = contentEl.createEl("input", { type: "password", cls: "litesync-modal-input" });
+    pw.setAttribute("autocomplete", "current-password");
+    const statusA = contentEl.createDiv({ cls: "litesync-history-meta" });
+    const rowA = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    const btnA = rowA.createEl("button", { text: "Verify and Switch to Strict Mode", cls: "mod-cta" });
+    btnA.onclick = () => void this.run(btnA, statusA, "Verifying…", () => proveByPassword(this.deps, pw.value));
+    pw.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        pw.blur();
+        btnA.click();
+      }
+    });
+    const details = contentEl.createEl("details");
+    details.createEl("summary", { text: "Forgot the Password? Set a New One on This Device" });
+    details.createEl("p", {
+      cls: "litesync-history-meta",
+      text: "This device can still auto-unlock, so it can set a new password for the same vault key (no new key is generated and existing notes stay readable). Other devices will then need the new password to unlock. Note that this only re-wraps the key — it cannot revoke anyone who already holds the old password or key."
+    });
+    const np1 = details.createEl("input", { type: "password", cls: "litesync-modal-input" });
+    np1.setAttribute("autocomplete", "new-password");
+    np1.placeholder = "New password (at least 8 characters)";
+    const np2 = details.createEl("input", { type: "password", cls: "litesync-modal-input" });
+    np2.setAttribute("autocomplete", "new-password");
+    np2.placeholder = "Enter It Again";
+    const statusB = details.createDiv({ cls: "litesync-history-meta" });
+    const rowB = details.createDiv({ cls: "litesync-resolver-footer" });
+    const btnB = rowB.createEl("button", { text: "Set the New Password and Switch" });
+    btnB.onclick = () => {
+      if (np1.value.length < 8) {
+        statusB.setText("The password needs at least 8 characters");
+        return;
+      }
+      if (np1.value !== np2.value) {
+        statusB.setText("The two passwords do not match");
+        return;
+      }
+      void this.run(btnB, statusB, "Re-wrapping…", () => proveByRewrap(this.deps, np1.value), true);
+    };
+    const footer = contentEl.createDiv({ cls: "litesync-resolver-footer" });
+    footer.createEl("button", { text: "Keep Auto Unlock on This Device" }).onclick = () => {
+      void (async () => {
+        const r = await keepLegacyTrust(this.deps);
+        if (r.ok) {
+          new import_obsidian20.Notice("Auto unlock on this device kept (recoverable key persistence). You can turn it off any time under Settings → Advanced.");
+          this.close();
+        }
+      })();
+    };
+    footer.createEl("button", { text: "Later" }).onclick = () => this.close();
+  }
+  async run(btn, status, busyText, prove, rewrapped = false) {
+    if (this.busy) return;
+    this.busy = true;
+    const label = btn.getText();
+    btn.disabled = true;
+    btn.setText(busyText);
+    try {
+      const r = await prove();
+      if (!r.ok) {
+        status.setText(trustMigrationErrorText(r.error));
+        return;
+      }
+      if (rewrapped) new import_obsidian20.Notice("The new vault password is active. Other devices need the new password to unlock next time.", 1e4);
+      await this.finish(btn, status);
+    } finally {
+      this.busy = false;
+      btn.disabled = false;
+      btn.setText(label);
+    }
+  }
+  async finish(btn, status) {
+    btn.disabled = true;
+    status.setText("Confirming that pending changes have been saved properly…");
+    const r = await advanceAfterProof(this.deps);
+    if (!r.ok) {
+      status.setText(trustMigrationErrorText(r.error));
+      btn.disabled = false;
+      return;
+    }
+    new import_obsidian20.Notice("Switched to strict session unlock: this device no longer stores auto-unlock material. You will need the vault password at the next launch.", 1e4);
+    this.close();
+  }
+};
+
 // src/main.ts
 function vaultKeyMaterialChanged(before, after) {
   if (before === null && after === null) return false;
@@ -10723,7 +14510,7 @@ function vaultKeyMaterialChanged(before, after) {
 var DEBOUNCE_MS = 3e3;
 var FOREGROUND_DEBOUNCE_MS = 2500;
 var MOBILE_MIN_INTERVAL_SECONDS = 60;
-var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
+var PrivateSyncPlugin = class extends import_obsidian21.Plugin {
   constructor() {
     super(...arguments);
     this.settings = { ...DEFAULT_SETTINGS };
@@ -10733,6 +14520,8 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.signingKeyPkcs8 = "";
     /** 待登记到服务器的签名公钥（登记成功后清空） */
     this.pendingSigningPublicKey = "";
+    /** 本设备签名公钥（常驻，不随登记清空；采纳配对信任锚时把自己加入信任集合） */
+    this.signingPublicKeyB64 = "";
     this.client = null;
     this.manager = null;
     this.ctx = null;
@@ -10742,6 +14531,10 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.foregroundTimer = null;
     this.intervalId = null;
     this.lastStatus = "idle";
+    /** 本次运行最近一次成功同步的时刻（设置页状态卡；不落盘，避免每轮同步写 data.json） */
+    this.lastSyncAt = 0;
+    /** 最近一次查询到的当前仓库名（状态卡；null = 尚未查询） */
+    this.currentVaultName = null;
     this.keyring = new Keyring();
     /** 同步安全 Gate（v0.12.1）：手动命令与自动同步共用的许可判断 */
     this.gate = new SyncGate();
@@ -10753,6 +14546,9 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.settingTab = null;
     /** v3.1 迁移：旧版本明文保存的 E2EE 密码，仅在首次启动时用一次后即抹除 */
     this.legacyE2eePassword = "";
+    // ---------- 高级恢复：用本地完整替换远端（0.20 / ADR-016） ----------
+    /** 作业执行期间（及中断后、用户决定之前）冻结普通同步。 */
+    this.replaceGateHeld = false;
   }
   async onload() {
     await this.loadSettings();
@@ -10784,7 +14580,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     });
     this.addCommand({
       id: "unlock-e2ee",
-      name: "Unlock End-to-End Encryption (Unlock E2EE)",
+      name: "Unlock Vault (Unlock E2EE)",
       callback: () => this.openUnlockModal()
     });
     this.addCommand({
@@ -10796,9 +14592,9 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     });
     this.addCommand({
       id: "list-devices",
-      name: "Device List (List devices)",
+      name: "Connected Devices (List devices)",
       callback: () => {
-        if (this.client) new DeviceListModal(this.app, this.client).open();
+        if (this.client) this.openDeviceList();
       }
     });
     this.addCommand({
@@ -10819,7 +14615,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.addRibbonIcon("refresh-cw", "LiteSync: Sync Now", () => void this.syncNow());
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
-        if (!(file instanceof import_obsidian18.TFile) || !this.ctx) return;
+        if (!(file instanceof import_obsidian21.TFile) || !this.ctx) return;
         menu.addItem(
           (item) => item.setTitle("LiteSync: Version History").setIcon("history").onClick(() => new HistoryModal(this.ctx, file.path).open())
         );
@@ -10832,6 +14628,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.app.workspace.onLayoutReady(() => void this.initialize());
   }
   onunload() {
+    this.keyring.dispose();
     this.manager?.dispose();
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
     if (this.foregroundTimer !== null) window.clearTimeout(this.foregroundTimer);
@@ -10843,7 +14640,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.store = new StateStore(this.app.vault.adapter, `${pluginDir}/state.json`);
     await this.store.load();
     if (this.store.corrupted) {
-      new import_obsidian18.Notice(
+      new import_obsidian21.Notice(
         "LiteSync: the local sync state file is corrupt (neither state-a/state-b.json can be read) and sync has stopped.\nDo not delete these two files; restore them from a backup or contact support.",
         0
       );
@@ -10857,19 +14654,21 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.queue.restore(this.store.state.pendingOps);
     await this.loadOrMigrateApiToken();
     this.keyring.setDoc(this.store.state.e2ee);
+    await this.prepareTrustMigration();
     if (this.keyring.needsUnlock) {
       if (this.settings.trustDevice && this.settings.deviceKeyB64 && this.keyring.doc) {
         const raw = await loadTrustedVmk(this.app, this.settings.deviceKeyB64, this.keyring.doc);
         if (raw) {
-          await this.keyring.unlockWithRaw(raw);
-          raw.fill(0);
+          try {
+            await this.keyring.unlockWithRaw(raw);
+          } finally {
+            raw.fill(0);
+          }
         }
       }
       if (this.keyring.needsUnlock && this.legacyE2eePassword) {
-        if (await this.keyring.unlock(this.legacyE2eePassword)) {
-          this.settings.trustDevice = true;
-          await this.persistTrust();
-          new import_obsidian18.Notice("The old \"remember password\" was migrated to \"trust this device\", and the plaintext password was removed from disk");
+        if (await this.keyring.unlock(this.legacyE2eePassword) === "unlocked") {
+          new import_obsidian21.Notice("The plaintext vault password stored by older versions has been removed from disk. This session is unlocked; you will need to enter it again at the next launch.");
         }
       }
       this.legacyE2eePassword = "";
@@ -10886,13 +14685,14 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       repoEpoch: this.store?.state.bootstrap.repoEpoch ?? "",
       keyEpoch: this.store?.state.bootstrap.keyEpoch ?? 0
     }));
-    if (import_obsidian18.Platform.isMobileApp && this.settings.syncObsidian) {
-      new import_obsidian18.Notice("The Obsidian config directory is not synced on mobile (desktop and mobile UI configs are incompatible); ordinary notes and attachments are unaffected");
+    if (import_obsidian21.Platform.isMobileApp && this.settings.syncObsidian) {
+      new import_obsidian21.Notice("The Obsidian config directory is not synced on mobile (desktop and mobile UI configs are incompatible); ordinary notes and attachments are unaffected");
     }
     try {
       const signing = await loadOrCreateSigningKey(this.app);
       this.signingKeyPkcs8 = signing.privateKeyPkcs8B64;
       this.pendingSigningPublicKey = signing.publicKeyB64;
+      this.signingPublicKeyB64 = signing.publicKeyB64;
     } catch (e) {
       console.debug("[litesync] signing key unavailable", e);
     }
@@ -10920,11 +14720,12 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       signingKeyPkcs8: () => this.signingKeyPkcs8,
       signingPublicKey: () => this.pendingSigningPublicKey,
       onSigningKeyRegistered: () => void (this.pendingSigningPublicKey = ""),
+      deviceSigningPublicKey: () => this.signingPublicKeyB64,
       log: (msg) => {
         if (this.settings.debug) console.debug(`[litesync] ${msg}`);
       },
-      notify: (msg, durationMs) => new import_obsidian18.Notice(msg, durationMs ?? 8e3),
-      onConflictsChanged: () => this.updateStatus(this.lastStatus),
+      notify: (msg, durationMs) => new import_obsidian21.Notice(msg, durationMs ?? 8e3),
+      onConflictsChanged: () => this.updateStatus(this.lastStatus, this.lastStatusDetail),
       e2ee: this.keyring,
       credentials: () => ({
         serverUrl: this.settings.serverUrl,
@@ -10933,7 +14734,11 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       }),
       refreshE2ee: async () => {
         const before = this.keyring.doc;
+        const context = this.keyring.contextGeneration;
         const doc = await this.client.getVaultKey();
+        if (context !== this.keyring.contextGeneration) {
+          throw new Error("The connection changed while fetching the key document (server, credential or vault changed) — this round is voided and will be retried later with the new connection");
+        }
         this.keyring.setDoc(doc);
         if (this.store) this.store.state.e2ee = doc;
         if (vaultKeyMaterialChanged(before, doc)) {
@@ -10958,23 +14763,139 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
         void this.manager.sync("startup");
       }
     }
+    void this.resumeTrustMigration();
+    const rj = this.store.state.replaceJob;
+    if (rj && jobUnfinished(rj) && !rj.bootstrapContext) {
+      this.holdReplaceGate();
+      new import_obsidian21.Notice(
+        "LiteSync\uFF1A\u6709\u4E00\u4E2A\u672A\u5B8C\u6210\u7684\u300C\u7528\u672C\u5730\u5B8C\u6574\u66FF\u6362\u8FDC\u7AEF\u300D\u4F5C\u4E1A\uFF0C\u666E\u901A\u540C\u6B65\u5DF2\u6682\u505C\u3002\n\u6253\u5F00 \u8BBE\u7F6E \u2192 LiteSync \u2192 \u9AD8\u7EA7 \u2192 \u9AD8\u7EA7\u6062\u590D\uFF0C\u67E5\u770B\u8FDB\u5EA6\u540E\u7EE7\u7EED\u3001\u653E\u5F03\u6216\u56DE\u6EDA\u3002",
+        15e3
+      );
+    }
+    void this.resumePendingRedeem();
+  }
+  // ---------- 严格会话解锁与旧信任迁移（v0.20 / ADR-013） ----------
+  async prepareTrustMigration() {
+    const tm = this.settings.trustMigration;
+    if (!tm) return;
+    const vid = this.store?.state.bootstrap.remoteVaultId ?? "";
+    if (!tm.vaultIdentity && vid) {
+      tm.vaultIdentity = vid;
+      await this.saveSettings();
+    }
+    if (tm.state === "clearing") await clearLegacyMaterial(this.trustDeps());
+  }
+  async resumeTrustMigration() {
+    const tm = this.settings.trustMigration;
+    if (!tm) return;
+    if (tm.state === "recovery_proven" || tm.state === "pending_writes_handled") {
+      const r = await advanceAfterProof(this.trustDeps());
+      if (r.ok && r.state === "strict_mode") new import_obsidian21.Notice("LiteSync: migration to strict session unlock complete");
+      this.refreshSettingsTab();
+      return;
+    }
+    if (tm.state === "legacy_trust_found" && !tm.noticeShown) {
+      tm.noticeShown = true;
+      await this.saveSettings();
+      new import_obsidian21.Notice(
+        "LiteSync\uFF1A\u672C\u8BBE\u5907\u4ECD\u5728\u4F7F\u7528\u65E7\u7684\u300C\u4FE1\u4EFB\u6B64\u8BBE\u5907\u300D\u6A21\u5F0F\uFF08\u5F85\u8FC1\u79FB\uFF09\u3002\n\u6253\u5F00 \u8BBE\u7F6E \u2192 LiteSync \u2192 \u52A0\u5BC6\u4E0E\u8BBE\u5907\uFF0C\u9A8C\u8BC1\u4ED3\u5E93\u5BC6\u7801\u540E\u5373\u53EF\u5207\u6362\u5230\u4E25\u683C\u4F1A\u8BDD\u89E3\u9501\u3002",
+        15e3
+      );
+    }
+  }
+  /** 迁移逻辑的 I/O 组装（ADR-013）。 */
+  trustDeps() {
+    const context = this.keyring.contextGeneration;
+    return {
+      settings: this.settings,
+      // 迁移的每一次落盘都读回核对：宿主的 saveData 写失败时不抛错（WIN-12 真机实测：data.json 只读）
+      saveSettings: () => saveTrustSettingsVerified(
+        () => this.saveSettings(),
+        async () => {
+          try {
+            const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+            return await this.app.vault.adapter.read(`${dir}/data.json`);
+          } catch {
+            return null;
+          }
+        },
+        this.settings
+      ),
+      secrets: this.app.secretStorage,
+      fetchKeyDoc: async () => {
+        if (!this.client || !this.isConfigured()) throw new Error("not configured");
+        return this.client.getVaultKeyWithFingerprint();
+      },
+      replaceKeyDoc: async (doc, fingerprint) => {
+        if (!this.client) throw new Error("not configured");
+        await this.client.putVaultKey(doc, true, fingerprint);
+      },
+      cachedKeyDoc: () => this.store?.state.e2ee ?? this.keyring.doc,
+      onKeyDocReplaced: async (doc, vmkRaw) => {
+        this.keyring.adopt(doc, await importVmk(vmkRaw), context);
+        if (this.store) {
+          this.store.state.e2ee = doc;
+          await this.store.save();
+        }
+        this.invalidateBinding("The vault key document has been re-wrapped with the new password");
+      },
+      pendingWrites: async () => {
+        if (!this.store) return { count: this.queue.size, durable: false };
+        await this.store.save();
+        return { count: this.queue.size, durable: !this.store.corrupted };
+      },
+      drainQueue: async () => {
+        if (!this.manager || !this.bootstrapReady || this.keyring.needsUnlock || this.queue.size === 0) return;
+        await this.manager.fullSync("trust-migration");
+      },
+      now: () => Date.now()
+    };
+  }
+  openTrustMigrationModal() {
+    new TrustMigrationModal(this.app, this.trustDeps(), () => this.refreshSettingsTab()).open();
+  }
+  /** 是否有尚未完成的旧信任迁移（设置页据此显示「旧设备信任待迁移」）。 */
+  trustMigrationPending() {
+    return migrationPending(this.settings);
+  }
+  /** 当前密钥策略的一句话说明。 */
+  keyPolicyText() {
+    return keyPolicyLabel(this.settings);
+  }
+  /** 解锁/启用弹窗里的策略提示：这次解锁会不会在本设备留下可自动还原密钥的材料。 */
+  unlockNote() {
+    if (migrationPending(this.settings)) {
+      return "This device still uses the legacy \"Trust This Device\" mode (migration pending). The migration entry point is under Settings → Encryption & Devices.";
+    }
+    if (persistenceExplicit(this.settings)) {
+      return "You turned on \"auto unlock on this device\": after unlocking, material that can restore the key automatically is stored on this device (you can turn it off under Settings → Advanced).";
+    }
+    return "Strict session unlock: valid only in this session; you must enter the password again after locking, switching vaults or restarting Obsidian.";
+  }
+  /** 用户显式开启了「可恢复密钥持久化」时，在拿到密钥后写入本设备材料。 */
+  async maybePersistTrust() {
+    if (persistenceExplicit(this.settings)) await this.persistTrust();
   }
   // ---------- Bootstrap（首次接入向导，v8） ----------
   get bootstrapReady() {
     return this.store?.bootstrapReady ?? false;
   }
-  openBootstrapWizard() {
+  /** opts.linkVaultId：刚兑换的连接链接指定并核对过的仓库（向导据此跳过选库页，见 linkedVaultToSkip）。 */
+  openBootstrapWizard(opts = {}) {
     if (this.wizardOpen || !this.ctx) return;
     if (!this.isConfigured()) {
-      new import_obsidian18.Notice("Fill in the Server URL and API Token in settings first");
+      new import_obsidian21.Notice("Fill in the Server URL and API Token in settings first");
       return;
     }
     this.wizardOpen = true;
     new BootstrapWizardModal(this.app, this.ctx, {
       setVaultChoice: (id) => this.setVaultChoice(id),
       vaultChoice: () => this.settings.vaultChoice,
-      trustDevice: () => this.settings.trustDevice,
-      setTrustDevice: (v) => this.setTrustDevice(v),
+      linkVaultId: opts.linkVaultId,
+      keyNote: () => this.unlockNote(),
+      replaceRemoteEnabled: () => this.settings.replaceRemoteEnabled,
+      repairPairing: () => this.openPasteLinkModal(),
+      afterKeyAvailable: () => this.maybePersistTrust(),
       setApiToken: (t) => this.setApiToken(t),
       openUnlock: (onUnlocked) => this.openUnlockModal(onUnlocked),
       onDone: () => {
@@ -11002,10 +14923,132 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   /** 「添加新设备」：生成一次性加密配对包并展示二维码/链接。 */
   openAddDeviceModal() {
     if (!this.client || !this.isConfigured()) {
-      new import_obsidian18.Notice("Fill in the Server URL and API Token in settings first");
+      new import_obsidian21.Notice("Connect a Vault First");
       return;
     }
-    new AddDeviceModal(this.app, this.client, this.settings).open();
+    new AddDeviceModal(this.app, this.client, this.settings, () => ({
+      anchor: this.store?.state.trustAnchor ?? null,
+      repoEpoch: this.store?.state.bootstrap.repoEpoch,
+      bootstrapReady: this.bootstrapReady
+    })).open();
+  }
+  // ---------- 连接链接导入（0.20 / ADR-014） ----------
+  /** 配对网络 I/O（新设备此刻没有凭据，全部是公开端点）。 */
+  pairingTransport() {
+    return {
+      fetchEnvelope: (server, id) => fetchPairingEnvelope(server, id),
+      redeem: (server, req) => redeemDeviceEnrollment(server, req),
+      consumeLegacy: (server, id) => consumePairing(server, id),
+      enrollLegacy: (server, secret, name) => enrollDevice(server, secret, name)
+    };
+  }
+  /** 兑换时上报的设备名（设置里没填时按平台给一个能认出来的默认名）。 */
+  deviceNameForEnrollment() {
+    if (this.settings.deviceName) return this.settings.deviceName;
+    if (import_obsidian21.Platform.isIosApp) return "Obsidian on iPhone / iPad";
+    if (import_obsidian21.Platform.isAndroidApp) return "Obsidian on Android";
+    return "Obsidian on Desktop";
+  }
+  /**
+   * 写入导入的连接配置（凭据进 SecretStorage）并把本设备重置为待接入。
+   *
+   * 一个本地 Obsidian 库同一时刻只绑定一个远端仓库：改连 = 作废绑定、暂停原同步，
+   * 旧账本在向导 preflight 发现归属不符时作废（本地笔记一个都不动）。
+   */
+  async applyPairingConfig(config, credential, v2) {
+    const url = config.serverUrl.trim().replace(/\/+$/, "");
+    if (/^http:\/\//i.test(url) && !isLoopbackUrl(url)) {
+      throw new Error("The server address in the connection config is a non-local http:// address — import refused (the credential would be exposed in plaintext)");
+    }
+    this.keyring.switchContext({ lock: true });
+    this.settings.serverUrl = url;
+    if (typeof config.syncIntervalSeconds === "number") this.settings.syncIntervalSeconds = config.syncIntervalSeconds;
+    if (typeof config.syncObsidian === "boolean") this.settings.syncObsidian = config.syncObsidian;
+    if (typeof config.ignorePatterns === "string") this.settings.ignorePatterns = config.ignorePatterns;
+    this.settings.vaultChoice = v2?.vaultId ?? "";
+    this.currentVaultName = config.selectedVault?.displayName ?? null;
+    await this.setApiToken(credential);
+    await this.saveSettings();
+    this.applySettings();
+    this.resetBootstrapState();
+    if (this.store) {
+      this.store.state.pendingPairingTrust = v2?.anchor && v2.vaultIdentity ? { vaultIdentity: v2.vaultIdentity, anchor: v2.anchor, receivedAt: Date.now() } : null;
+      await this.store.save();
+    }
+  }
+  /** 上次兑换没收到响应：在服务端保留窗口内用同一个兑换编号续传。 */
+  async resumePendingRedeem() {
+    await resumePendingRedeem(this);
+  }
+  holdReplaceGate() {
+    if (this.replaceGateHeld) return;
+    if (this.gate.isMigrationActive && this.gate.migrationLockOwner !== REPLACE_LOCK_OWNER) return;
+    this.gate.beginMigration("\"Replace Remote with Local\" Job", REPLACE_LOCK_OWNER);
+    this.replaceGateHeld = true;
+  }
+  releaseReplaceGate() {
+    if (!this.replaceGateHeld) return;
+    this.gate.endMigration();
+    this.replaceGateHeld = false;
+  }
+  /**
+   * 是否有需要用户处理的替换作业（设置页据此在执行入口关闭时仍显示「诊断、放弃或回滚」）：
+   * 未完成的作业，或已部分/全部完成、可以生成反向作业的正向作业。
+   */
+  replaceJobNeedsAttention() {
+    const j = this.store?.state.replaceJob ?? null;
+    if (j === null || j.bootstrapContext) return false;
+    if (jobUnfinished(j)) return true;
+    return j.kind === "local-replace-remote" && j.items.some((i) => i.status === "done");
+  }
+  /** 设置页 → 高级 → 高级恢复（已接入的设备）。 */
+  openReplaceRemote() {
+    if (!this.ctx || !this.manager || !this.client || !this.bootstrapReady) {
+      new import_obsidian21.Notice("Finish Joining First");
+      return;
+    }
+    if (this.keyring.needsUnlock) {
+      new import_obsidian21.Notice("Unlock the Vault First");
+      this.openUnlockModal();
+      return;
+    }
+    void (async () => {
+      let name = this.currentVaultName ?? "";
+      try {
+        const cur = (await this.client.listVaults()).find((v) => v.current);
+        if (cur) name = cur.name;
+      } catch {
+      }
+      new ReplaceRemoteModal(this.app, this.ctx, {
+        bootstrapContext: false,
+        // 阶段保护（0.20.1）：关闭时只读预览 + 诊断/放弃/回滚，正向执行不可用
+        executionEnabled: this.settings.replaceRemoteEnabled,
+        vaultName: name,
+        vaultChoice: this.settings.vaultChoice,
+        // 先等同步收敛：待推送队列里的本地修改若不先推完，作业的预览与真实状态不一致
+        beforePlan: async () => {
+          await this.manager.fullSync("pre-replace");
+        },
+        // 续跑前先完成一次权威绑定校验（重启后 gate 处于 unbound；作业冻结期间同步轮只做校验、不推拉）
+        beforeResume: async () => {
+          await this.manager.sync("replace-resume");
+        },
+        holdSync: () => this.holdReplaceGate(),
+        releaseSync: () => this.releaseReplaceGate(),
+        onCompleted: async () => {
+          void this.manager?.sync("replace-done");
+        }
+      }).open();
+    })();
+  }
+  /** 打开网页注册/登录（已知服务器时直接打开，否则先问地址）。 */
+  openWebsite() {
+    const url = websiteUrl(this.settings.serverUrl);
+    if (url) {
+      window.open(url);
+      return;
+    }
+    new OpenWebsiteModal(this.app, (u) => window.open(u)).open();
   }
   /** 「导入配对链接」：手动粘贴其他设备生成的配对链接。 */
   openPasteLinkModal() {
@@ -11020,9 +15063,9 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     if (!this.ctx) return;
     try {
       const state = await abortMetadataMigration(this.ctx);
-      new import_obsidian18.Notice(`Aborted the path encryption migration; vault metadata state: ${state}`);
+      new import_obsidian21.Notice(`Aborted the path encryption migration; vault metadata state: ${state}`);
     } catch (e) {
-      new import_obsidian18.Notice(`Abort migration failed: ${e instanceof Error ? e.message : String(e)}`, 1e4);
+      new import_obsidian21.Notice(`Abort migration failed: ${e instanceof Error ? e.message : String(e)}`, 1e4);
     }
   }
   /**
@@ -11034,22 +15077,22 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   confirmMetaEncryption() {
     if (!this.ctx) return;
     if (!this.settings.experimentalMetaEncryption) {
-      new import_obsidian18.Notice(
+      new import_obsidian21.Notice(
         "\"Encrypt Paths & File Names\" is still experimental in v0.12.x and is off by default.\nTo try it on a test vault, turn it on in Settings → Experimental (never on your only real vault)",
         12e3
       );
       return;
     }
     if (!this.keyring.enabled) {
-      new import_obsidian18.Notice("Please enable end-to-end encryption first");
+      new import_obsidian21.Notice("Please enable end-to-end encryption first");
       return;
     }
     if (!this.keyring.unlocked) {
-      new import_obsidian18.Notice("Please unlock end-to-end encryption first (Unlock E2EE)");
+      new import_obsidian21.Notice("Unlock the vault first (command \"Unlock Vault\")");
       return;
     }
     if (this.store?.state.bootstrap.metaState === "encrypted") {
-      new import_obsidian18.Notice("Paths and file names are already encrypted");
+      new import_obsidian21.Notice("Paths and file names are already encrypted");
       return;
     }
     new ConfirmMetaEncryptionModal(this.app, this.settings.allowIrreversibleMetaErase, () => {
@@ -11058,7 +15101,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async runMetaEncryption() {
     if (!this.ctx || !this.manager) return;
-    const progress = new import_obsidian18.Notice("Encrypting paths and file names…", 0);
+    const progress = new import_obsidian21.Notice("Encrypting paths and file names…", 0);
     try {
       const r = await encryptMetadata(this.ctx, {
         onProgress: (p) => {
@@ -11068,35 +15111,35 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
         allowIrreversibleComplete: this.settings.allowIrreversibleMetaErase
       });
       progress.hide();
-      new import_obsidian18.Notice(
+      new import_obsidian21.Notice(
         r.erased ? `Metadata encryption complete: ${r.migrated} file paths have been pseudonymised and the plaintext paths on the server erased.\nOther devices will reconcile automatically on the next sync (needs 0.12+ and E2EE unlocked)` : `Pseudonymised ${r.migrated} file paths (vault state: ${r.metaState}).\nv0.12.1 does not perform the irreversible plaintext erasure: the server still keeps the old plaintext path records (tombstones/history); wait for the v0.13.0 privacy tombstone ledger for the real erasure.\nYou can always "Abort Path Encryption Migration" in settings to return to plain.`,
         15e3
       );
     } catch (e) {
       progress.hide();
-      new import_obsidian18.Notice(`Metadata encryption failed (re-runnable to resume): ${e instanceof Error ? e.message : String(e)}`, 1e4);
+      new import_obsidian21.Notice(`Metadata encryption failed (re-runnable to resume): ${e instanceof Error ? e.message : String(e)}`, 1e4);
     }
   }
   /** 「升级加密信封」（v9.2；v9.3 起目标为 LSE3）：把旧信封密文重新加密。 */
   async runEnvelopeUpgrade() {
     if (!this.ctx) return;
     if (!this.keyring.enabled) {
-      new import_obsidian18.Notice("End-to-end encryption is not enabled — no envelope upgrade needed");
+      new import_obsidian21.Notice("End-to-end encryption is not enabled — no envelope upgrade needed");
       return;
     }
-    const progress = new import_obsidian18.Notice("Upgrading encryption envelopes…", 0);
+    const progress = new import_obsidian21.Notice("Upgrading encryption envelopes…", 0);
     try {
       await this.manager?.fullSync("pre-envelope-upgrade");
       const r = await upgradeEnvelopes(this.ctx, (p) => {
         progress.setMessage(`Upgrading encryption envelopes ${p.done}/${p.total}\uFF1A${p.current}`);
       });
       progress.hide();
-      new import_obsidian18.Notice(
+      new import_obsidian21.Notice(
         r.upgraded > 0 ? `Encryption envelope upgrade complete: ${r.upgraded} files upgraded to LSE3${r.skipped ? `\uFF0C${r.skipped} skipped (re-runnable to resume)` : ""}` : "All files are already LSE3 envelopes — no upgrade needed"
       );
     } catch (e) {
       progress.hide();
-      new import_obsidian18.Notice(
+      new import_obsidian21.Notice(
         e instanceof SyncBlockedError ? e.message : `Envelope upgrade failed: ${e instanceof Error ? e.message : String(e)}`,
         1e4
       );
@@ -11119,7 +15162,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   }
   /** 移动端第一阶段不同步 .obsidian，无论设置如何（v6 计划 Part 27）。 */
   effectiveSyncObsidian() {
-    return this.settings.syncObsidian && !import_obsidian18.Platform.isMobileApp;
+    return this.settings.syncObsidian && !import_obsidian21.Platform.isMobileApp;
   }
   /**
    * 这个路径要不要做大小填充（v0.17 / 计划书 §11.1）。
@@ -11148,7 +15191,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
    */
   async runPlatformProbe() {
     const pluginDir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
-    new import_obsidian18.Notice("LiteSync: probing platform compatibility…");
+    new import_obsidian21.Notice("LiteSync: probing platform compatibility…");
     try {
       const rep = await runPlatformProbe(this.app, pluginDir, this.manifest.version, this.committer);
       const md = renderProbeReport(rep);
@@ -11157,11 +15200,11 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       await this.app.vault.create(path, md);
       const unsafe = rep.results.filter((r) => r.verdict === "unsafe").length;
       const limited = rep.results.filter((r) => r.verdict === "limited").length;
-      new import_obsidian18.Notice(
+      new import_obsidian21.Notice(
         unsafe > 0 ? `Probe complete: found ${unsafe} unsafe, please send "${path}" and report it to the developer` : limited > 0 ? `Probe complete: no unsafe items, ${limited} restricted, written to "${path}\u300D` : `Probe complete: no problems found, written to "${path}\u300D`
       );
     } catch (e) {
-      new import_obsidian18.Notice(`Platform probe failed: ${e instanceof Error ? e.message : String(e)}`);
+      new import_obsidian21.Notice(`Platform probe failed: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   /** 设置变化后重建忽略规则和定时器。 */
@@ -11172,7 +15215,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       this.intervalId = null;
     }
     if (this.settings.autoSync && this.settings.syncIntervalSeconds > 0) {
-      const seconds = import_obsidian18.Platform.isMobileApp ? Math.max(MOBILE_MIN_INTERVAL_SECONDS, this.settings.syncIntervalSeconds) : this.settings.syncIntervalSeconds;
+      const seconds = import_obsidian21.Platform.isMobileApp ? Math.max(MOBILE_MIN_INTERVAL_SECONDS, this.settings.syncIntervalSeconds) : this.settings.syncIntervalSeconds;
       this.intervalId = window.setInterval(() => {
         if (this.isConfigured() && this.bootstrapReady) void this.manager?.sync("interval");
       }, seconds * 1e3);
@@ -11181,11 +15224,11 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async syncNow() {
     if (!this.isConfigured()) {
-      new import_obsidian18.Notice("Fill in the Server URL and API Token in settings first");
+      new import_obsidian21.Notice("Fill in the Server URL and API Token in settings first");
       return;
     }
     if (!this.manager) {
-      new import_obsidian18.Notice("The plugin has not finished initializing — please wait");
+      new import_obsidian21.Notice("The plugin has not finished initializing — please wait");
       return;
     }
     if (!this.bootstrapReady) {
@@ -11196,21 +15239,21 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     await this.manager.sync("manual");
     const err = this.manager.lastSyncError;
     if (err) {
-      new import_obsidian18.Notice(`Sync failed: ${err.message}`, 8e3);
+      new import_obsidian21.Notice(`Sync failed: ${err.message}`, 8e3);
       return;
     }
     const block = this.ctx ? syncGateBlock(this.ctx) : null;
     if (block) {
-      new import_obsidian18.Notice(`Sync not run: ${block.message}`, 8e3);
+      new import_obsidian21.Notice(`Sync not run: ${block.message}`, 8e3);
       return;
     }
     const c = this.manager.lastSyncCounters;
     if (!c) {
-      new import_obsidian18.Notice("Sync not run: check the status bar or try again later");
+      new import_obsidian21.Notice("Sync not run: check the status bar or try again later");
       return;
     }
     const detail = c.pulled > 0 || c.pushed > 0 ? `downloaded ${c.pulled}, uploaded ${c.pushed}` : "Already up to date";
-    new import_obsidian18.Notice(
+    new import_obsidian21.Notice(
       c.conflicts > 0 ? `Sync complete: ${detail}\uFF0C${c.conflicts} conflicts pending (Command palette → Resolve Sync Conflicts)` : `Sync complete ✓ ${detail}`
     );
   }
@@ -11222,6 +15265,10 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       const info = await this.client.info();
       const perr = protocolError(info);
       if (perr) return perr;
+      if (!this.bootstrapReady && this.store?.state.pendingPairingTrust) {
+        this.openBootstrapWizard();
+        return null;
+      }
       if ((info.latestSequence ?? 0) === 0 && (info.encryptionState ?? "plaintext") === "plaintext" && !this.bootstrapReady && this.ctx !== null && this.manager !== null) {
         if (await this.hasMultipleVaults()) {
           this.openBootstrapWizard();
@@ -11246,23 +15293,23 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   async firstSyncNow() {
     const pre = await preflight(this.ctx);
     if (pre.remoteFiles.length > 0) {
-      new import_obsidian18.Notice("The remote vault already has content — switching to the setup wizard");
+      new import_obsidian21.Notice("The remote vault already has content — switching to the setup wizard");
       this.openBootstrapWizard();
       return;
     }
     await bootstrapLocalInit(this.ctx, pre);
     this.updateStatus("idle");
-    new import_obsidian18.Notice("Initialized, starting the first sync");
+    new import_obsidian21.Notice("Initialized, starting the first sync");
     void this.manager.sync("bootstrap");
   }
   /** 首次配置「设置 E2EE 并立即同步」：空仓启用（无迁移）→ local-init → 首轮同步即密文。 */
   openFirstSyncE2eeModal() {
     new EnableE2eeModal(
       this.app,
-      this.settings.trustDevice,
-      async (password, trustDevice) => {
+      this.unlockNote(),
+      async (password) => {
         await enableE2eeOnEmptyRemote(this.ctx, password);
-        await this.setTrustDevice(trustDevice);
+        await this.maybePersistTrust();
         await this.firstSyncNow();
         this.refreshSettingsTab();
         return 0;
@@ -11311,7 +15358,10 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     const changed = this.apiTokenValue !== value;
     this.apiTokenValue = value;
     this.app.secretStorage.setSecret(API_TOKEN_SECRET_ID, value);
-    if (changed) this.invalidateBinding("The API Token changed");
+    if (changed) {
+      this.keyring.switchContext({ lock: false });
+      this.invalidateBinding("The API Token changed");
+    }
     if (this.settings.apiToken !== "") {
       this.settings.apiToken = "";
       await this.saveSettings();
@@ -11329,9 +15379,16 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
    */
   async setVaultChoice(vaultId) {
     if (this.settings.vaultChoice === vaultId) return;
+    this.keyring.switchContext({ lock: true });
+    if (this.store) this.store.state.e2ee = null;
     this.settings.vaultChoice = vaultId;
     await this.saveSettings();
     this.invalidateBinding("Target vault switched");
+  }
+  /** 设置页改了 Server URL：换服务器 = 换账号与仓库（PL-01），锁定并作废旧连接上的一切进行中任务。 */
+  onServerUrlChanged() {
+    this.keyring.switchContext({ lock: true });
+    this.invalidateBinding("The Server URL changed");
   }
   invalidateBinding(reason) {
     this.gate.markUnbound(reason);
@@ -11353,7 +15410,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       this.apiTokenValue = this.settings.apiToken;
       this.settings.apiToken = "";
       await this.saveSettings();
-      new import_obsidian18.Notice("The API Token was migrated to Obsidian SecretStorage");
+      new import_obsidian21.Notice("The API Token was migrated to Obsidian SecretStorage");
     }
   }
   rebuildIgnoreMatcher() {
@@ -11369,13 +15426,13 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   registerVaultEvents() {
     const enqueue = (p) => {
       void p.catch((e) => {
-        new import_obsidian18.Notice(`LiteSync: could not record the pending sync change (${e instanceof Error ? e.message : String(e)}\uFF09`, 8e3);
+        new import_obsidian21.Notice(`LiteSync: could not record the pending sync change (${e instanceof Error ? e.message : String(e)}\uFF09`, 8e3);
       });
     };
     const track = (file, action) => {
       if (this.manager?.applyingRemote) return;
       if (this.ignoreMatcher?.ignores(file.path)) return;
-      if (file instanceof import_obsidian18.TFile) {
+      if (file instanceof import_obsidian21.TFile) {
         enqueue(this.queue.add(file.path, action));
         this.scheduleDebounced();
       }
@@ -11385,7 +15442,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     this.registerEvent(
       this.app.vault.on("delete", (f) => {
         if (this.manager?.applyingRemote) return;
-        if (f instanceof import_obsidian18.TFolder) {
+        if (f instanceof import_obsidian21.TFolder) {
           for (const path of this.store?.paths() ?? []) {
             if (path.startsWith(f.path + "/")) enqueue(this.queue.add(path, "delete"));
           }
@@ -11403,7 +15460,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
           if (!t) return false;
           return !this.keyring.enabled || t.generation !== void 0 && !!t.fileId;
         };
-        if (f instanceof import_obsidian18.TFolder) {
+        if (f instanceof import_obsidian21.TFolder) {
           for (const path of this.store?.paths() ?? []) {
             if (!path.startsWith(oldPath + "/")) continue;
             const newPath = f.path + "/" + path.slice(oldPath.length + 1);
@@ -11461,39 +15518,130 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     return quantizeMtime(mtimeMs, this.settings.mtimeGranularitySeconds);
   }
   updateStatus(status, detail) {
-    if (!this.statusEl) return;
+    if (status === "synced" || status === "conflict") this.lastSyncAt = Date.now();
     this.lastStatus = status;
-    const texts = {
-      idle: "LiteSync",
-      syncing: "\u21BB Syncing",
-      synced: "\u2713 Synced",
-      conflict: "! Conflict",
-      offline: "\xD7 Offline",
-      locked: "\u{1F512} Locked"
-    };
-    let text = texts[status];
+    this.lastStatusDetail = detail;
+    this.settingTab?.stateChanged();
+    if (!this.statusEl) return;
     const pending = this.store?.conflictPaths().length ?? 0;
-    if (pending > 0 && status !== "syncing" && status !== "locked") {
-      text = `! ${pending} Conflict${pending > 1 ? "s" : ""}`;
-    }
+    const { text, tip } = statusBarLabel({
+      status,
+      conflicts: pending,
+      credentialRejected: this.gate.sessionBlock()?.reason === "credential-rejected",
+      online: typeof navigator === "undefined" || navigator.onLine !== false,
+      detail
+    });
     this.statusEl.setText(text);
-    this.statusEl.setAttribute("aria-label", detail ?? text);
+    this.statusEl.setAttribute("aria-label", tip);
     const clickable = pending > 0 || status === "locked";
     this.statusEl.toggleClass("litesync-status-clickable", clickable);
     this.statusEl.onclick = !clickable ? null : status === "locked" ? () => this.openUnlockModal() : this.ctx ? () => new ConflictListModal(this.ctx).open() : null;
   }
+  // ---------- 设置页状态卡（v0.20 / UI 规格 D06） ----------
+  /** 是否已填写服务器与凭据（设置页据此切换新手入口与日常入口）。 */
+  get configured() {
+    return this.isConfigured();
+  }
+  /** 状态卡输入：只读快照。 */
+  statusInput() {
+    return {
+      configured: this.isConfigured(),
+      bootstrapReady: this.bootstrapReady,
+      credentialRejected: this.gate.sessionBlock()?.reason === "credential-rejected",
+      e2ee: !this.keyring.enabled ? "disabled" : this.keyring.needsUnlock ? "locked" : "unlocked",
+      vaultName: this.currentVaultName,
+      lastSyncAt: this.lastSyncAt,
+      conflicts: this.store?.conflictPaths().length ?? 0,
+      migrationPending: migrationPending(this.settings),
+      keyPolicyText: keyPolicyLabel(this.settings),
+      syncing: this.manager?.isSyncing ?? false,
+      // 账号中心暂时无法确认登录状态（503 IDENTITY_UNAVAILABLE）：状态卡如实告知，主按钮不变、不提示重新连接
+      retryNotice: (() => {
+        const err = this.manager?.lastSyncError;
+        return err instanceof ApiError && err.is("IDENTITY_UNAVAILABLE") ? IDENTITY_UNAVAILABLE_TEXT : null;
+      })(),
+      // 最近一轮没有完成的原因（P04）：凭据被拒、账号中心暂不可用各有专门的行，这里不重复
+      syncIssue: (() => {
+        if (this.lastStatus !== "offline") return null;
+        if (this.gate.sessionBlock()?.reason === "credential-rejected") return null;
+        const err = this.manager?.lastSyncError;
+        if (err instanceof ApiError && err.is("IDENTITY_UNAVAILABLE")) return null;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return "No network connection — it will retry automatically when you are back online";
+        return this.lastStatusDetail ?? "Sync Paused";
+      })(),
+      autoSync: this.settings.autoSync,
+      recoveryPending: this.replaceJobNeedsAttention(),
+      now: Date.now()
+    };
+  }
+  /** 记住当前仓库名（设置页查询到后调用；只在内存里）。 */
+  rememberVaultName(name) {
+    if (this.currentVaultName === name) return;
+    this.currentVaultName = name;
+    this.settingTab?.stateChanged();
+  }
+  runPrimaryAction(kind) {
+    switch (kind) {
+      case "connect":
+      case "reconnect":
+        this.openPasteLinkModal();
+        return;
+      case "finish-setup":
+        this.openBootstrapWizard();
+        return;
+      case "unlock":
+        this.openUnlockModal();
+        return;
+      case "sync-now":
+        void this.syncNow().then(() => this.refreshSettingsTab());
+        return;
+    }
+  }
+  runSecondaryAction(kind) {
+    if (kind === "migrate") this.openTrustMigrationModal();
+    else if (this.ctx) new ConflictListModal(this.ctx).open();
+  }
+  /** 打开冲突列表（设置页「同步选项」）。 */
+  openConflicts() {
+    if (this.ctx) new ConflictListModal(this.ctx).open();
+  }
+  /** 当前笔记的版本历史（设置页「恢复与帮助」；与命令「文件版本历史」相同）。 */
+  openActiveFileHistory() {
+    if (!this.ctx) {
+      new import_obsidian21.Notice("Connect a Vault First");
+      return;
+    }
+    const file = this.app.workspace.getActiveFile();
+    if (!file) {
+      new import_obsidian21.Notice("Open a note first, then look at its version history (you can also pick \"LiteSync: Version History\" in the file menu)");
+      return;
+    }
+    new HistoryModal(this.ctx, file.path).open();
+  }
+  /** 设备列表（设置页「连接与仓库」节）。 */
+  openDeviceList() {
+    if (this.client && this.isConfigured()) new DeviceListModal(this.app, this.client, deviceManageUrl(this.settings.serverUrl), (u) => window.open(u)).open();
+    else new import_obsidian21.Notice("Connect a Vault First");
+  }
   // ---------- E2EE ----------
   /** 设置页的 E2EE 状态与按钮文案。 */
   e2eeStatusText() {
+    if (!this.keyring.enabled && !this.bootstrapReady) {
+      return { desc: "Confirm when you finish joining whether this vault is end-to-end encrypted (an encrypted vault needs the vault password)", action: "Finish Joining…" };
+    }
     if (!this.keyring.enabled) {
       return { desc: "Not enabled: the server stores plaintext (only the HTTPS transport is encrypted)", action: "Enable End-to-End Encryption…" };
     }
     if (this.keyring.needsUnlock) {
-      return { desc: "Enabled · 🔒 Locked (sync is paused)", action: "Unlock…" };
+      return { desc: "Enabled · 🔒 Locked (sync paused, pending changes are kept on this device)", action: "Unlock…" };
     }
-    return { desc: "Enabled · 🔓 Unlocked", action: "Lock This Device" };
+    return { desc: "Enabled · 🔓 Unlocked (valid for this session). Locking only pauses sync and decryption on this device; local notes stay readable", action: "Lock" };
   }
   async e2eeAction() {
+    if (!this.keyring.enabled && !this.bootstrapReady) {
+      this.openBootstrapWizard();
+      return;
+    }
     if (!this.keyring.enabled) {
       this.openEnableModal();
       return;
@@ -11504,7 +15652,7 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     }
     this.keyring.lock();
     this.updateStatus("locked");
-    new import_obsidian18.Notice("Locked, sync on this device is paused");
+    new import_obsidian21.Notice("Locked: sync and decryption are paused on this device; local notes can still be read and edited");
   }
   /**
    * 打开 E2EE 解锁弹窗。onUnlocked：接入向导传入——解锁成功后原地继续
@@ -11512,24 +15660,27 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
    * 把选仓库和接入方式各走两遍）。
    */
   openUnlockModal(onUnlocked) {
-    new UnlockModal(this.app, this.settings.trustDevice, async (password, trustDevice) => {
-      if (!this.keyring.doc) {
-        if (!this.client) return "The plugin has not finished initializing";
-        try {
-          const doc = await this.client.getVaultKey();
-          if (!doc) return "The server has not enabled end-to-end encryption";
-          this.keyring.setDoc(doc);
-          if (this.store) {
-            this.store.state.e2ee = doc;
-            await this.store.save();
-          }
-        } catch (e) {
-          return `Cannot connect to the server: ${e instanceof Error ? e.message : String(e)}`;
-        }
-      }
-      if (!await this.keyring.unlock(password)) return "Wrong password";
-      await this.setTrustDevice(trustDevice);
-      new import_obsidian18.Notice("E2EE unlocked ✓");
+    new UnlockModal(this.app, this.unlockNote(), async (password, isCancelled) => {
+      if (!this.client) return "The plugin has not finished initializing";
+      const client = this.client;
+      const r = await runUnlockFlow(
+        {
+          keyring: this.keyring,
+          // 新设备可能还没有缓存 vault key 文档，先从服务器获取
+          fetchKeyDoc: () => client.getVaultKey(),
+          storeKeyDoc: async (doc) => {
+            if (this.store) {
+              this.store.state.e2ee = doc;
+              await this.store.save();
+            }
+          },
+          afterUnlocked: () => this.maybePersistTrust()
+        },
+        password,
+        isCancelled
+      );
+      if (!r.ok) return r.message;
+      new import_obsidian21.Notice("Vault Unlocked ✓");
       this.updateStatus("idle");
       this.refreshSettingsTab();
       if (onUnlocked) {
@@ -11544,10 +15695,10 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
   }
   openEnableModal() {
     if (!this.ctx || !this.manager) {
-      new import_obsidian18.Notice("The plugin has not finished initializing — please wait");
+      new import_obsidian21.Notice("The plugin has not finished initializing — please wait");
       return;
     }
-    new EnableE2eeModal(this.app, this.settings.trustDevice, async (password, trustDevice, onProgress) => {
+    new EnableE2eeModal(this.app, this.unlockNote(), async (password, onProgress) => {
       const migrated = await enableE2ee(
         this.ctx,
         password,
@@ -11555,14 +15706,14 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
         () => this.manager.fullSync("pre-e2ee-migration"),
         onProgress
       );
-      await this.setTrustDevice(trustDevice);
+      await this.maybePersistTrust();
       this.updateStatus("synced");
       this.refreshSettingsTab();
       return migrated;
     }).open();
   }
   // ---------- Trusted Device ----------
-  /** 是否存在可用的设备信任（用于设置页显示「忘记此设备」）。 */
+  /** 是否存在可用的设备信任（用于设置页显示「清除自动解锁材料并锁定」）。 */
   hasTrustedDevice() {
     return this.settings.trustDevice && this.settings.deviceKeyB64 !== "";
   }
@@ -11576,10 +15727,20 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     }
     await this.saveSettings();
   }
-  /** 开关「信任此设备」：开 → 立即持久化（若已解锁）；关 → 删除本地信任。 */
+  /**
+   * 开关「可恢复密钥持久化」（高级区，显式选择）：开 → 立即持久化（若已解锁）；关 → 删除本地材料。
+   *
+   * 旧版本遗留的材料尚未证明可恢复时（ADR-013），开关**不能**直接删它——
+   * 对忘了密码的用户那可能是唯一的钥匙。此时改为打开迁移向导，返回 false。
+   */
   async setTrustDevice(value) {
+    if (migrationPending(this.settings)) {
+      this.openTrustMigrationModal();
+      return false;
+    }
     this.settings.trustDevice = value;
     if (value) {
+      this.settings.trustMigration = null;
       await this.saveSettings();
       await this.persistTrust();
     } else {
@@ -11587,16 +15748,21 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
       this.settings.deviceKeyB64 = "";
       await this.saveSettings();
     }
+    return true;
   }
-  /** 忘记此设备：删除设备信任并立即锁定。 */
+  /** 清除自动解锁材料并锁定（旧称「忘记此设备」）：删除设备信任并立即锁定（旧材料未证明可恢复时转交迁移向导）。 */
   async forgetThisDevice() {
+    if (migrationPending(this.settings)) {
+      this.openTrustMigrationModal();
+      return;
+    }
     forgetTrustedDevice(this.app);
     this.settings.trustDevice = false;
     this.settings.deviceKeyB64 = "";
     await this.saveSettings();
     this.keyring.lock();
     this.updateStatus("locked");
-    new import_obsidian18.Notice("Forgot this device and locked it; you will need to re-enter the E2EE password next time");
+    new import_obsidian21.Notice("The auto-unlock material was cleared from this device and it is locked; you will need to enter the vault password next time");
   }
   async loadSettings() {
     const raw = await this.loadData() ?? {};
@@ -11606,7 +15772,11 @@ var PrivateSyncPlugin = class extends import_obsidian18.Plugin {
     delete raw.rememberE2eePassword;
     this.settings = { ...DEFAULT_SETTINGS, ...raw };
     if (hadLegacyRemember) this.settings.trustDevice = true;
-    if (this.legacyE2eePassword !== "" || hadLegacyRemember) {
+    const policyChanged = applyKeyPolicy(this.settings, this.app.secretStorage, {
+      vaultIdentity: "",
+      now: Date.now()
+    });
+    if (this.legacyE2eePassword !== "" || hadLegacyRemember || policyChanged) {
       await this.saveSettings();
     }
   }
