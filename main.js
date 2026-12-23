@@ -12855,14 +12855,14 @@ var StateStore = class {
    * 各处业务代码各查各的很容易漏掉一种。这里按**优先级**给出唯一答案：
    * 冲突 > 阻塞 > 待手动删除 > 已跟踪 > 未跟踪。
    */
-  viewOf(path) {
+  viewOf(path, stat) {
     const state = this.state.files[path];
     const conflict = this.state.conflicts[path];
     if (conflict !== void 0) return { kind: "conflict", path, state, conflict };
     const blockedKey = state?.fileId ?? path;
     const blocked = this.state.blockedChanges[blockedKey] ?? this.state.blockedChanges[path];
     if (blocked !== void 0) return { kind: "blocked", path, state, blocked };
-    if (this.state.pendingDeletes[path] !== void 0) return { kind: "pending-delete", path };
+    if (this.hasPendingDelete(path, stat)) return { kind: "pending-delete", path };
     if (this.state.bootstrap.status === "pending") return { kind: "bootstrap-pending", path, state };
     if (state !== void 0) return { kind: "tracked", path, state };
     return { kind: "untracked", path };
@@ -13032,8 +13032,18 @@ var StateStore = class {
     this.state.checkpointChain = [];
   }
   // ---------- 待手动删除（移动端删除安全，v6） ----------
-  hasPendingDelete(path) {
-    return this.state.pendingDeletes[path] !== void 0;
+  hasPendingDelete(path, stat) {
+    const t = this.state.pendingDeletes[path];
+    if (t === void 0) return false;
+    if (stat && typeof stat.mtimeMs === "number" && stat.mtimeMs >= t - 2000) {
+      delete this.state.pendingDeletes[path];
+      return false;
+    }
+    if (Date.now() - t > 600000) {
+      delete this.state.pendingDeletes[path];
+      return false;
+    }
+    return true;
   }
   setPendingDelete(path) {
     this.state.pendingDeletes[path] = Date.now();
