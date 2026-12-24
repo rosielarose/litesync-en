@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # litesync-en-apply.sh -- apply the litesync-en patches to a LiteSync bundle.
 #
-# THREE PATCHES, IN THIS ORDER
+# TWO PATCHES, IN THIS ORDER
 #   1. the string translation (Chinese UI -> English), from patcher/table.json
 #   2. the trash fix, from patcher/patch-trash.js
-#   3. the pendingDeletes re-create fix, from patcher/patch-pendingdelete.js
 #
 # The order matters: the translation step refuses to run on a bundle whose
 # literal count changed, and the trash fix changes the literals.
@@ -32,7 +31,6 @@ fi
 TABLE="$REPO_DIR/patcher/table.json"
 SCRIPT="$REPO_DIR/patcher/litesync_en4.js"
 TRASH="$REPO_DIR/patcher/patch-trash.js"
-PD="$REPO_DIR/patcher/patch-pendingdelete.js"
 ACORN="$REPO_DIR/patcher/vendor/acorn"
 
 TARGET="${1:-}"
@@ -49,7 +47,6 @@ fi
 [[ -f "$TABLE" ]]  || { echo "ERROR: missing $TABLE"; exit 1; }
 [[ -f "$SCRIPT" ]] || { echo "ERROR: missing $SCRIPT"; exit 1; }
 [[ -f "$TRASH" ]]  || { echo "ERROR: missing $TRASH"; exit 1; }
-[[ -f "$PD" ]]     || { echo "ERROR: missing $PD"; exit 1; }
 
 if [[ ! -d "$ACORN" ]]; then
   echo "  acorn not vendored -- installing it locally"
@@ -62,5 +59,4 @@ echo "  target: $TARGET"
 echo "  repo:   $REPO_DIR"
 ACORN_PATH="$ACORN" node "$SCRIPT" "$TARGET" "$TABLE"
 ACORN_PATH="$ACORN" node "$TRASH" "$TARGET"
-node "$PD" "$TARGET"
-echo "  English UI + trash fix + pendingDeletes fix applied. Restart Obsidian to see it."
+echo "  English UI + trash fix applied. Restart Obsidian to see it."
